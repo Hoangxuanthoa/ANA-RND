@@ -67,6 +67,8 @@ import { DrawingSheetA4 } from "@/components/breakdown/studio/DrawingSheetA4";
 import { MultiDrawingExport } from "@/components/breakdown/studio/MultiDrawingExport";
 import { BomSheet } from "@/components/breakdown/studio/BomSheet";
 import { ActivityPanel } from "@/components/breakdown/studio/ActivityPanel";
+import { useProductAutosave } from "@/components/breakdown/studio/useProductAutosave";
+import { SaveStatusBadge } from "@/components/breakdown/studio/SaveStatusBadge";
 import { buildDrawingBundle, frameWithoutLid, productHasLid } from "@/lib/breakdown/drawingBundle";
 import { applySpec, manualAfterEdit, normalizeSpec, SPEC_SHAPES, type ShapeSpecConfig, type SpecShape } from "@/lib/breakdown/weaveSpec";
 import type { SpecUi } from "@/components/breakdown/studio/SpecTag";
@@ -317,6 +319,12 @@ function BreakdownStudio({ id }: { id: string }) {
   // it always did (see the original comment this replaced), just restoring
   // from `GET /api/breakdowns/:id/products` instead of IndexedDB.
   const [hydrated, setHydrated] = useState(false);
+  const {
+    status: saveStatus,
+    retry: retrySave,
+    markSaved,
+    creatingRef,
+  } = useProductAutosave({ breakdownId: id, products, activeId, enabled: hydrated && !readOnly, dbIdByCodeRef });
   useEffect(() => {
     let cancelled = false;
     // The rules load alongside the products so a brand-new first product can be
@@ -343,6 +351,7 @@ function BreakdownStudio({ id }: { id: string }) {
           dbIdByCodeRef.current = Object.fromEntries(payload.products.map((p) => [p.data.id, p.id]));
           const maxSeq = Math.max(0, ...nextProducts.map((p) => Number(p.id.replace(/^P/, "")) || 0));
           productSeqRef.current = maxSeq + 1;
+          markSaved(nextProducts);
           const restored = payload.breakdown.activeProductId && payload.products.find((p) => p.id === payload.breakdown.activeProductId);
           setProducts(nextProducts);
           setActiveId(restored ? restored.data.id : nextProducts[0].id);
@@ -363,56 +372,45 @@ function BreakdownStudio({ id }: { id: string }) {
         const fresh = withSpec(createProduct(productSeqRef.current++));
         setProducts([fresh]);
         setActiveId(fresh.id);
-        fetch(`/api/breakdowns/${id}/products`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: fresh.id, name: fresh.name, data: fresh }),
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((created: ApiProduct | null) => {
-            if (!cancelled && created) dbIdByCodeRef.current[fresh.id] = created.id;
-          });
+        createRow(fresh);
         setHydrated(true);
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [id]);
+    // createRow only touches refs and the autosave hook’s stable callbacks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, markSaved]);
 
-  // Debounced autosave — PATCHes every product's current name/data (a
-  // breakdown typically holds a handful of products, so this is cheap) plus
-  // which one is active, same 400ms cadence the original IndexedDB save
-  // used. A product not yet in dbIdByCodeRef (just created, POST still in
-  // flight) is skipped — addProduct's own POST already carries its initial
-  // data, so skipping here never loses anything, just avoids a duplicate
-  // write racing the POST.
-  useEffect(() => {
-    if (!hydrated || readOnly) return;
-    const timer = setTimeout(() => {
-      for (const p of products) {
-        const dbId = dbIdByCodeRef.current[p.id];
-        if (!dbId) continue;
-        fetch(`/api/breakdowns/${id}/products/${dbId}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name: p.name, data: p }),
-        });
-      }
-      fetch(`/api/breakdowns/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ activeProductId: dbIdByCodeRef.current[activeId] ?? null }),
-      });
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [products, activeId, hydrated, readOnly, id]);
   const [showDrawing, setShowDrawing] = useState(false);
   const [showBom, setShowBom] = useState(false);
   const [showMultiExport, setShowMultiExport] = useState(false);
   const [showActivity, setShowActivity] = useState(false);
 
   const active = products.find((p) => p.id === activeId) ?? products[0];
+
+  // Posted immediately (not left to the debounced autosave) so the product has a
+  // row to PATCH against. If it fails, the autosave creates it on its retry.
+  function createRow(product: ProductState) {
+    creatingRef.current.add(product.id);
+    fetch(`/api/breakdowns/${id}/products`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: product.id, name: product.name, data: product }),
+    })
+      .then((r) => (r.ok && !r.redirected ? r.json() : null))
+      .then((created: ApiProduct | null) => {
+        if (!created) return;
+        dbIdByCodeRef.current[product.id] = created.id;
+        markSaved([product]);
+      })
+      .catch(() => {})
+      .finally(() => {
+        creatingRef.current.delete(product.id);
+        retrySave(); // sends anything typed meanwhile (or retries the create)
+      });
+  }
 
   // A new product starts with its shape's Quy cách applied (and following it).
   function withSpec(p: ProductState): ProductState {
@@ -1002,19 +1000,7 @@ function BreakdownStudio({ id }: { id: string }) {
     const product = withSpec(createProduct(productSeqRef.current++));
     setProducts((prev) => [...prev, product]);
     setActiveId(product.id);
-    // Posted immediately (not left to the debounced autosave above) so
-    // dbIdByCodeRef has a row to PATCH against before that effect's next
-    // tick — the debounce loop silently skips any product still missing
-    // from the map.
-    fetch(`/api/breakdowns/${id}/products`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code: product.id, name: product.name, data: product }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((created: ApiProduct | null) => {
-        if (created) dbIdByCodeRef.current[product.id] = created.id;
-      });
+    createRow(product);
   }
 
   // ▲/▼ in ProductList: swap the product with its neighbour, then persist the
@@ -1059,6 +1045,7 @@ function BreakdownStudio({ id }: { id: string }) {
     const next = [...products.slice(0, from + 1), copy, ...products.slice(from + 1)];
     setProducts(next);
     setActiveId(copy.id);
+    creatingRef.current.add(copy.id);
     reorderChainRef.current = reorderChainRef.current.then(async () => {
       try {
         const res = await fetch(`/api/breakdowns/${id}/products`, {
@@ -1066,9 +1053,10 @@ function BreakdownStudio({ id }: { id: string }) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: copy.id, name: copy.name, data: copy, duplicatedFrom: source.id }),
         });
-        if (!res.ok) return;
+        if (!res.ok || res.redirected) return;
         const created: ApiProduct = await res.json();
         dbIdByCodeRef.current[copy.id] = created.id;
+        markSaved([copy]);
         const order = next.map((p) => dbIdByCodeRef.current[p.id]).filter((x): x is string => !!x);
         await fetch(`/api/breakdowns/${id}/products/reorder`, {
           method: "PUT",
@@ -1077,6 +1065,9 @@ function BreakdownStudio({ id }: { id: string }) {
         });
       } catch {
         // Autosave/reload will reconcile; nothing useful to surface here.
+      } finally {
+        creatingRef.current.delete(copy.id);
+        retrySave();
       }
     });
   }
@@ -1138,6 +1129,7 @@ function BreakdownStudio({ id }: { id: string }) {
           )}
         </div>
         <div className="flex items-center gap-3">
+          {canEdit && <SaveStatusBadge status={saveStatus} onRetry={retrySave} />}
           {canEdit && (
             <button
               type="button"
