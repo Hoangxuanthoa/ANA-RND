@@ -106,6 +106,7 @@ export function TopNav() {
       {canViewMyTasks(role) && <NavLink href="/my-tasks" fullWidth={fullWidth}>My Task</NavLink>}
       {canManageCollections(role) && <NavLink href="/collections" fullWidth={fullWidth}>Collections</NavLink>}
       {canViewBreakdown(role) && <NavLink href="/breakdown" fullWidth={fullWidth}>Bóc tách kỹ thuật</NavLink>}
+      {(role === "ADMIN" || role === "RND") && <NavLink href="/ve-3d" fullWidth={fullWidth}>Vẽ 3D</NavLink>}
       {canReviewProducts(role) && (
         <NavLink href="/review" badge={pendingCount} fullWidth={fullWidth}>
           Duyệt sản phẩm

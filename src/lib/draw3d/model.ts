@@ -1,0 +1,256 @@
+// Data model of the "Vẽ 3D" prototype: every object is a flat outline drawn on
+// some plane, pulled out along that plane's normal. Units are mm, Z is up.
+// Pure functions only — no three.js scene, no DOM.
+
+export type Vec2 = [number, number];
+export type Vec3 = [number, number, number];
+
+export type SolidKind = "rect" | "circle" | "poly";
+
+export interface Solid {
+  id: string;
+  name: string;
+  kind: SolidKind;
+  origin: Vec3; // a point of the drawing plane
+  u: Vec3; // plane axes; n = u × v is the pull direction
+  v: Vec3;
+  n: Vec3;
+  pts: Vec2[]; // closed outline in (u, v), counter-clockwise
+  soft: number[]; // outline vertices that are inside a curve (no edge, no snap)
+  circle?: { c: Vec2; r: number };
+  height: number; // >= 0; 0 = a flat face not pulled yet
+}
+
+// "top"/"bottom" = the two caps; a number = the side along outline edge i.
+export type FaceId = "top" | "bottom" | number;
+
+export const add = (a: Vec3, b: Vec3): Vec3 => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+export const sub = (a: Vec3, b: Vec3): Vec3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+export const mul = (a: Vec3, k: number): Vec3 => [a[0] * k, a[1] * k, a[2] * k];
+export const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+export const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+export const length = (a: Vec3) => Math.hypot(a[0], a[1], a[2]);
+export const unit = (a: Vec3): Vec3 => {
+  const l = length(a);
+  return l > 1e-9 ? mul(a, 1 / l) : [0, 0, 0];
+};
+// Trims floating point noise so repeated moves/rotations stay on whole numbers.
+export const clean = (x: number) => Math.round(x * 1000) / 1000;
+const cleanVec = (a: Vec3): Vec3 => [clean(a[0]), clean(a[1]), clean(a[2])];
+
+export interface Plane {
+  origin: Vec3;
+  u: Vec3;
+  v: Vec3;
+  n: Vec3;
+}
+
+// Axes of a drawing plane with normal n: horizontal faces keep u = X; upright
+// faces keep u horizontal so "rộng × cao" reads naturally.
+export function planeFrom(origin: Vec3, normal: Vec3): Plane {
+  const n = unit(normal);
+  const u: Vec3 = Math.abs(n[2]) > 0.999 ? [1, 0, 0] : unit(cross([0, 0, 1], n));
+  return { origin, u, v: cross(n, u), n };
+}
+
+export const toPlane = (plane: Plane, p: Vec3): Vec2 => [dot(sub(p, plane.origin), plane.u), dot(sub(p, plane.origin), plane.v)];
+export const fromPlane = (plane: Plane, p: Vec2, h = 0): Vec3 => add(add(add(plane.origin, mul(plane.u, p[0])), mul(plane.v, p[1])), mul(plane.n, h));
+
+export function signedArea(pts: Vec2[]): number {
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum / 2;
+}
+
+export function selfIntersects(pts: Vec2[]): boolean {
+  const side = (a: Vec2, b: Vec2, c: Vec2) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const [a, b, c, d] = [pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]];
+      if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true;
+    }
+  }
+  return false;
+}
+
+export function circlePoints(c: Vec2, r: number, segments = 64): Vec2[] {
+  return Array.from({ length: segments }, (_, i): Vec2 => {
+    const a = (2 * Math.PI * i) / segments;
+    return [c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)];
+  });
+}
+
+// Points of the arc a → b passing through `via` (a excluded, b included).
+export function arcPoints(a: Vec2, b: Vec2, via: Vec2, segments = 24): Vec2[] {
+  const d = 2 * (a[0] * (b[1] - via[1]) + b[0] * (via[1] - a[1]) + via[0] * (a[1] - b[1]));
+  if (Math.abs(d) < 1e-6) return [b];
+  const sq = (p: Vec2) => p[0] * p[0] + p[1] * p[1];
+  const cx = (sq(a) * (b[1] - via[1]) + sq(b) * (via[1] - a[1]) + sq(via) * (a[1] - b[1])) / d;
+  const cy = (sq(a) * (via[0] - b[0]) + sq(b) * (a[0] - via[0]) + sq(via) * (b[0] - a[0])) / d;
+  const r = Math.hypot(a[0] - cx, a[1] - cy);
+  const angle = (p: Vec2) => Math.atan2(p[1] - cy, p[0] - cx);
+  const turn = (from: number, to: number) => (((to - from) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  const a0 = angle(a);
+  const ccw = turn(a0, angle(b));
+  // Go counter-clockwise if that way passes `via`, else clockwise.
+  const sweep = turn(a0, angle(via)) <= ccw ? ccw : ccw - 2 * Math.PI;
+  return Array.from({ length: segments }, (_, i): Vec2 => {
+    if (i === segments - 1) return b;
+    const t = a0 + (sweep * (i + 1)) / segments;
+    return [cx + r * Math.cos(t), cy + r * Math.sin(t)];
+  });
+}
+
+export const vertex = (s: Solid, i: number, h: number): Vec3 => fromPlane(s, s.pts[i], h);
+
+export function solidVertices(s: Solid): Vec3[] {
+  const levels = s.height > 0 ? [0, s.height] : [0];
+  return levels.flatMap((h) => s.pts.map((_, i) => vertex(s, i, h)));
+}
+
+export interface Box {
+  min: Vec3;
+  max: Vec3;
+}
+
+export function boundsOf(solids: Solid[]): Box | null {
+  const points = solids.flatMap(solidVertices);
+  if (!points.length) return null;
+  const min: Vec3 = [...points[0]];
+  const max: Vec3 = [...points[0]];
+  for (const p of points) {
+    for (let k = 0; k < 3; k++) {
+      min[k] = Math.min(min[k], p[k]);
+      max[k] = Math.max(max[k], p[k]);
+    }
+  }
+  return { min: cleanVec(min), max: cleanVec(max) };
+}
+
+// Size of the outline along its own u and v axes.
+export function outlineSize(s: Solid): Vec2 {
+  const xs = s.pts.map((p) => p[0]);
+  const ys = s.pts.map((p) => p[1]);
+  return [clean(Math.max(...xs) - Math.min(...xs)), clean(Math.max(...ys) - Math.min(...ys))];
+}
+
+export const translate = (s: Solid, by: Vec3): Solid => ({ ...s, origin: cleanVec(add(s.origin, by)) });
+
+// Keeps height >= 0 when a cap was pushed past the other one.
+function normalize(s: Solid): Solid {
+  if (s.height >= 0) return { ...s, height: clean(s.height) };
+  return { ...s, origin: cleanVec(add(s.origin, mul(s.n, s.height))), height: clean(-s.height) };
+}
+
+export function faceNormal(s: Solid, face: FaceId): Vec3 {
+  if (face === "top") return s.n;
+  if (face === "bottom") return mul(s.n, -1);
+  const a = s.pts[face];
+  const b = s.pts[(face + 1) % s.pts.length];
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+  const [x, y] = [(b[1] - a[1]) / len, -(b[0] - a[0]) / len];
+  return unit(add(mul(s.u, x), mul(s.v, y)));
+}
+
+// Faces of a curve can't be pushed one facet at a time (except a whole circle).
+export function canPush(s: Solid, face: FaceId): boolean {
+  if (typeof face !== "number" || s.kind === "circle") return true;
+  return !s.soft.includes(face) && !s.soft.includes((face + 1) % s.pts.length);
+}
+
+// Moves one face outwards by d (negative = inwards). Returns the same object
+// when the move would turn the outline inside out.
+export function pushFace(s: Solid, face: FaceId, d: number): Solid {
+  if (face === "top") return normalize({ ...s, height: s.height + d });
+  if (face === "bottom") return normalize({ ...s, origin: cleanVec(add(s.origin, mul(s.n, -d))), height: s.height + d });
+  if (s.kind === "circle" && s.circle) {
+    const r = clean(s.circle.r + d);
+    return r > 0.5 ? { ...s, circle: { c: s.circle.c, r }, pts: circlePoints(s.circle.c, r) } : s;
+  }
+  const i = face;
+  const j = (face + 1) % s.pts.length;
+  const [ax, ay] = s.pts[i];
+  const [bx, by] = s.pts[j];
+  const len = Math.hypot(bx - ax, by - ay) || 1;
+  const [mx, my] = [((by - ay) / len) * d, (-(bx - ax) / len) * d];
+  const pts = s.pts.map((p, k): Vec2 => (k === i || k === j ? [clean(p[0] + mx), clean(p[1] + my)] : p));
+  return signedArea(pts) > 1 && !selfIntersects(pts) ? { ...s, pts } : s;
+}
+
+// Sets the outline's size along u and v, keeping its lower-left corner.
+export function resizeOutline(s: Solid, width: number, depth: number): Solid {
+  if (!(width > 0) || !(depth > 0)) return s;
+  if (s.kind === "circle" && s.circle) return { ...s, circle: { c: s.circle.c, r: width / 2 }, pts: circlePoints(s.circle.c, width / 2) };
+  const [w, d] = outlineSize(s);
+  const x0 = Math.min(...s.pts.map((p) => p[0]));
+  const y0 = Math.min(...s.pts.map((p) => p[1]));
+  return { ...s, pts: s.pts.map((p): Vec2 => [clean(x0 + ((p[0] - x0) * width) / w), clean(y0 + ((p[1] - y0) * depth) / d)]) };
+}
+
+// Turns solids 90° around a world axis through the centre of their shared box,
+// then puts them back on the level they stood on.
+export function rotate90(solids: Solid[], axis: 0 | 1 | 2): Solid[] {
+  const box = boundsOf(solids);
+  if (!box) return solids;
+  const centre: Vec3 = mul(add(box.min, box.max), 0.5);
+  const turn = (a: Vec3): Vec3 => {
+    if (axis === 0) return [a[0], -a[2], a[1]];
+    if (axis === 1) return [a[2], a[1], -a[0]];
+    return [-a[1], a[0], a[2]];
+  };
+  const turned = solids.map((s) => ({ ...s, origin: cleanVec(add(centre, turn(sub(s.origin, centre)))), u: turn(s.u), v: turn(s.v), n: turn(s.n) }));
+  const after = boundsOf(turned)!;
+  return turned.map((s) => translate(s, [0, 0, box.min[2] - after.min[2]]));
+}
+
+export interface SnapPoint {
+  p: Vec3;
+  label: string;
+  rank: number; // lower wins when several are under the cursor
+}
+
+export function snapPoints(solids: Solid[]): SnapPoint[] {
+  const out: SnapPoint[] = [{ p: [0, 0, 0], label: "Gốc", rank: 0 }];
+  for (const s of solids) {
+    const levels = s.height > 0 ? [0, s.height] : [0];
+    for (const h of levels) {
+      s.pts.forEach((pt, i) => {
+        if (s.soft.includes(i)) return;
+        const next = (i + 1) % s.pts.length;
+        out.push({ p: vertex(s, i, h), label: "Đỉnh", rank: 0 });
+        if (!s.soft.includes(next)) out.push({ p: fromPlane(s, [(pt[0] + s.pts[next][0]) / 2, (pt[1] + s.pts[next][1]) / 2], h), label: "Trung điểm", rank: 1 });
+      });
+      if (s.circle) {
+        const { c, r } = s.circle;
+        out.push({ p: fromPlane(s, c, h), label: "Tâm", rank: 0 });
+        for (const q of circlePoints(c, r, 4)) out.push({ p: fromPlane(s, q, h), label: "Trên đường tròn", rank: 1 });
+      } else {
+        const xs = s.pts.map((p) => p[0]);
+        const ys = s.pts.map((p) => p[1]);
+        out.push({ p: fromPlane(s, [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2], h), label: "Giữa mặt", rank: 2 });
+      }
+    }
+    if (s.height > 0) {
+      s.pts.forEach((_, i) => {
+        if (!s.soft.includes(i)) out.push({ p: vertex(s, i, s.height / 2), label: "Trung điểm", rank: 1 });
+      });
+    }
+  }
+  return out;
+}
+
+export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
+  return solids.flatMap((s) => {
+    const n = s.pts.length;
+    const levels = s.height > 0 ? [0, s.height] : [0];
+    const loops = levels.flatMap((h) => s.pts.map((_, i): [Vec3, Vec3] => [vertex(s, i, h), vertex(s, (i + 1) % n, h)]));
+    const posts = s.height > 0 ? s.pts.flatMap((_, i): [Vec3, Vec3][] => (s.soft.includes(i) ? [] : [[vertex(s, i, 0), vertex(s, i, s.height)]])) : [];
+    return [...loops, ...posts];
+  });
+}

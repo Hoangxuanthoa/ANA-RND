@@ -1,0 +1,1138 @@
+// The interactive part of the "Vẽ 3D" prototype: a three.js view plus the
+// drawing tools, SketchUp style (click, move, click — or type the size + Enter).
+// React only renders the toolbar and panels around it and reads `EngineState`.
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import {
+  add,
+  arcPoints,
+  boundsOf,
+  canPush,
+  circlePoints,
+  clean,
+  dot,
+  faceNormal,
+  fromPlane,
+  length,
+  mul,
+  planeFrom,
+  pushFace,
+  resizeOutline,
+  rotate90,
+  selfIntersects,
+  signedArea,
+  snapPoints,
+  snapSegments,
+  solidVertices,
+  sub,
+  toPlane,
+  translate,
+  unit,
+  type FaceId,
+  type Plane,
+  type Solid,
+  type Vec2,
+  type Vec3,
+} from "./model";
+
+export type Tool = "select" | "rect" | "circle" | "line" | "push" | "move";
+export type ViewName = "iso" | "top" | "front" | "right";
+
+export interface EngineState {
+  solids: Solid[];
+  selection: string[];
+  tool: Tool;
+  hint: string;
+  measureLabel: string;
+  measure: string;
+  typed: string;
+  arc: boolean;
+  copy: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
+}
+
+interface Snap {
+  p: Vec3;
+  label: string;
+}
+
+type Action =
+  | { kind: "rect"; plane: Plane; start: Vec3; end: Vec2 }
+  | { kind: "circle"; plane: Plane; centre: Vec3; r: number }
+  | { kind: "line"; plane: Plane; pts: Vec2[]; soft: number[]; arcEnd: Vec2 | null }
+  | { kind: "push"; id: string; face: FaceId; from: Vec3; normal: Vec3; d: number; downY: number }
+  | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null };
+
+const STORAGE_KEY = "ana-ve3d-v1";
+const SNAP_PX = 11;
+const GRID = 5; // free points land on multiples of 5 mm
+const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4 };
+const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
+
+const fmt = (mm: number) => String(Math.round(mm * 10) / 10);
+const vec = (a: Vec3) => new THREE.Vector3(a[0], a[1], a[2]);
+const arr = (a: THREE.Vector3): Vec3 => [a.x, a.y, a.z];
+const newId = () => Math.random().toString(36).slice(2, 10);
+const parseNumbers = (text: string) => text.split(/[x×;, ]+/i).filter(Boolean).map(Number);
+
+function loadSolids(): Solid[] {
+  try {
+    const data = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "[]");
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
+export class DrawEngine {
+  private solids: Solid[] = [];
+  private selection = new Set<string>();
+  private tool: Tool = "select";
+  private action: Action | null = null;
+  private past: Solid[][] = [];
+  private future: Solid[][] = [];
+  // Lets a number typed right after an operation correct that operation.
+  private redoWith: ((typed: string) => void) | null = null;
+  private typed = "";
+  private arcMode = false;
+  private copyMode = false;
+  private ctrlAlone = false;
+  private counter = 1;
+
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera = new THREE.PerspectiveCamera(38, 1, 2, 200000);
+  private controls: OrbitControls;
+  private solidLayer = new THREE.Group();
+  private overlay = new THREE.Group();
+  private raycaster = new THREE.Raycaster();
+  private pointer = { x: 0, y: 0, downX: 0, downY: 0, down: false, inside: false };
+  private lastSnap: Snap | null = null;
+  private boxEl: HTMLDivElement;
+  private tipEl: HTMLDivElement;
+  private observer: ResizeObserver;
+  private frame = 0;
+
+  constructor(
+    private host: HTMLElement,
+    private onChange: (state: EngineState) => void,
+  ) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.domElement.style.display = "block";
+    this.renderer.domElement.style.touchAction = "none";
+    host.appendChild(this.renderer.domElement);
+
+    this.boxEl = document.createElement("div");
+    this.boxEl.style.cssText = "position:absolute;display:none;border:1px solid #1d7fd8;background:rgba(29,127,216,.12);pointer-events:none";
+    this.tipEl = document.createElement("div");
+    this.tipEl.style.cssText =
+      "position:absolute;display:none;padding:2px 7px;border-radius:5px;background:#1f2a22;color:#fff;font-size:11px;font-weight:600;white-space:nowrap;pointer-events:none";
+    host.append(this.boxEl, this.tipEl);
+
+    this.scene.background = new THREE.Color(0xf4f5f2);
+    this.camera.up.set(0, 0, 1);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x8c8c80, 2.1));
+    const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+    sun.position.set(600, -900, 1600);
+    this.scene.add(sun);
+
+    const grid = new THREE.GridHelper(4000, 40, 0xbfc4bb, 0xdde0d9);
+    grid.rotation.x = Math.PI / 2;
+    grid.position.z = -0.4;
+    this.scene.add(grid);
+    ([[COLORS.x, [2000, 0, 0]], [COLORS.y, [0, 2000, 0]], [COLORS.z, [0, 0, 2000]]] as const).forEach(([color, end]) => {
+      this.scene.add(this.makeLine([[0, 0, 0], end as unknown as Vec3], color));
+    });
+    this.scene.add(this.solidLayer, this.overlay);
+
+    // Added before OrbitControls so our cursor position is current when it
+    // handles the same event.
+    const el = this.renderer.domElement;
+    el.addEventListener("pointerdown", this.handleDown);
+    el.addEventListener("pointermove", this.handleMove);
+    el.addEventListener("pointerup", this.handleUp);
+    el.addEventListener("pointerleave", this.handleLeave);
+    el.addEventListener("contextmenu", this.preventMenu);
+    window.addEventListener("keydown", this.handleKey);
+    window.addEventListener("keyup", this.handleKeyUp);
+
+    // Left button draws; middle or right button orbits (Shift = pan).
+    this.controls = new OrbitControls(this.camera, el);
+    this.controls.mouseButtons = { MIDDLE: THREE.MOUSE.ROTATE, RIGHT: THREE.MOUSE.ROTATE };
+    this.controls.zoomToCursor = true;
+
+    this.observer = new ResizeObserver(() => this.resize());
+    this.observer.observe(host);
+
+    this.solids = loadSolids();
+    this.counter = this.solids.length + 1;
+    this.resize();
+    this.setView("iso");
+    this.rebuild();
+    this.emit();
+    const loop = () => {
+      this.frame = requestAnimationFrame(loop);
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+    };
+    loop();
+  }
+
+  dispose() {
+    cancelAnimationFrame(this.frame);
+    this.observer.disconnect();
+    window.removeEventListener("keydown", this.handleKey);
+    window.removeEventListener("keyup", this.handleKeyUp);
+    this.controls.dispose();
+    this.clearGroup(this.solidLayer);
+    this.clearGroup(this.overlay);
+    this.renderer.dispose();
+    this.renderer.domElement.remove();
+    this.boxEl.remove();
+    this.tipEl.remove();
+  }
+
+  // ---------- public commands (toolbar / panels) ----------
+
+  setTool(tool: Tool) {
+    this.cancel();
+    this.tool = tool;
+    this.copyMode = false;
+    this.arcMode = false;
+    this.redoWith = null;
+    this.emit();
+  }
+
+  setView(view: ViewName) {
+    const box = boundsOf(this.solids);
+    const centre = box ? vec(mul(add(box.min, box.max), 0.5)) : new THREE.Vector3(0, 0, 150);
+    const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 : 600, 150);
+    const distance = (radius / Math.sin((this.camera.fov * Math.PI) / 360)) * Math.max(1, 1 / this.camera.aspect) * 1.1;
+    const dir = { iso: [1, -1.25, 0.85], top: [0, -0.0001, 1], front: [0, -1, 0], right: [1, 0, 0] }[view] as Vec3;
+    this.controls.target.copy(centre);
+    this.camera.position.copy(centre).add(vec(unit(dir)).multiplyScalar(distance));
+    this.controls.update();
+  }
+
+  undo() {
+    const previous = this.past.pop();
+    if (!previous) return;
+    this.cancel();
+    this.redoWith = null;
+    this.future.push(this.solids);
+    this.replace(previous);
+  }
+
+  redo() {
+    const next = this.future.pop();
+    if (!next) return;
+    this.cancel();
+    this.past.push(this.solids);
+    this.replace(next);
+  }
+
+  selectAll() {
+    this.selection = new Set(this.solids.map((s) => s.id));
+    this.rebuild();
+    this.emit();
+  }
+
+  removeSelected() {
+    if (!this.selection.size) return;
+    this.commit(this.solids.filter((s) => !this.selection.has(s.id)));
+  }
+
+  clearAll() {
+    this.cancel();
+    if (this.solids.length) this.commit([]);
+  }
+
+  // Copies the selection next to itself and switches to "Di chuyển".
+  duplicateSelected() {
+    const chosen = this.chosen();
+    const box = boundsOf(chosen);
+    if (!box) return;
+    const copies = this.clone(chosen, [box.max[0] - box.min[0] + 50, 0, 0]);
+    this.selection = new Set(copies.map((s) => s.id));
+    this.commit([...this.solids, ...copies]);
+  }
+
+  rotateSelected(axis: 0 | 1 | 2) {
+    const chosen = this.chosen();
+    if (!chosen.length) return;
+    const turned = new Map(rotate90(chosen, axis).map((s) => [s.id, s]));
+    this.commit(this.solids.map((s) => turned.get(s.id) ?? s));
+  }
+
+  rename(id: string, name: string) {
+    this.commit(this.solids.map((s) => (s.id === id ? { ...s, name } : s)));
+  }
+
+  // The lower corner stays put, so a longer side always grows towards +X/+Y/+Z.
+  setSize(id: string, width: number, depth: number, height: number) {
+    this.commit(
+      this.solids.map((s) => {
+        if (s.id !== id) return s;
+        const resized = { ...resizeOutline(s, width, depth), height: Math.max(clean(height) || 0, 0) };
+        return translate(resized, sub(boundsOf([s])!.min, boundsOf([resized])!.min));
+      }),
+    );
+  }
+
+  toggleArc() {
+    this.arcMode = !this.arcMode;
+    if (this.action?.kind === "line") this.action.arcEnd = null;
+    if (this.action) this.hover();
+    else this.emit();
+  }
+
+  toggleCopy() {
+    this.copyMode = !this.copyMode;
+    if (this.action) this.hover();
+    else this.emit();
+  }
+
+  // Moves the selection so that its lower corner lands on `min`.
+  setPosition(min: Vec3) {
+    const box = boundsOf(this.chosen());
+    if (!box || min.some((x) => !Number.isFinite(x))) return;
+    const by = sub(min, box.min);
+    this.commit(this.solids.map((s) => (this.selection.has(s.id) ? translate(s, by) : s)));
+  }
+
+  // ---------- state ----------
+
+  private chosen = () => this.solids.filter((s) => this.selection.has(s.id));
+
+  private clone(solids: Solid[], by: Vec3): Solid[] {
+    return solids.map((s) => ({ ...translate(s, by), id: newId(), name: s.name }));
+  }
+
+  private commit(next: Solid[]) {
+    this.past.push(this.solids);
+    if (this.past.length > 100) this.past.shift();
+    this.future = [];
+    this.redoWith = null;
+    this.replace(next);
+  }
+
+  private replace(next: Solid[]) {
+    this.solids = next;
+    const ids = new Set(next.map((s) => s.id));
+    this.selection = new Set([...this.selection].filter((id) => ids.has(id)));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Storage full or blocked: the drawing just isn't kept after reload.
+    }
+    this.rebuild();
+    // Drop highlights and snap marks that belonged to the old shapes.
+    this.lastSnap = null;
+    this.tipEl.style.display = "none";
+    this.drawOverlay();
+    this.emit();
+  }
+
+  private emit() {
+    const [measureLabel, measure] = this.measureText();
+    this.onChange({
+      solids: this.solids,
+      selection: [...this.selection],
+      tool: this.tool,
+      hint: this.hintText(),
+      measureLabel,
+      measure,
+      typed: this.typed,
+      arc: this.arcMode,
+      copy: this.copyMode,
+      canUndo: this.past.length > 0,
+      canRedo: this.future.length > 0,
+    });
+  }
+
+  private hintText(): string {
+    const a = this.action;
+    switch (this.tool) {
+      case "select":
+        return "Bấm để chọn (Shift = chọn thêm), kéo khung để chọn nhiều. Xoay hình: giữ chuột phải.";
+      case "rect":
+        return a ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter." : "Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối).";
+      case "circle":
+        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : "Bấm tâm hình tròn.";
+      case "line":
+        if (!a) return "Bấm điểm đầu của đường viền.";
+        if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
+        return `${this.arcMode ? "Đang vẽ CUNG: bấm điểm cuối của cung." : "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter."} A = đổi thẳng/cung. Bấm lại điểm đầu (hoặc Enter) để khép hình.`;
+      case "push":
+        return a ? "Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một mặt để kéo dày / đẩy vào.";
+      case "move":
+        return a
+          ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
+          : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
+    }
+  }
+
+  private measureText(): [string, string] {
+    const a = this.action;
+    if (!a) return ["Số đo", ""];
+    if (a.kind === "rect") return ["Dài × rộng (mm)", `${fmt(Math.abs(a.end[0]))} × ${fmt(Math.abs(a.end[1]))}`];
+    if (a.kind === "circle") return ["Đường kính (mm)", fmt(a.r * 2)];
+    if (a.kind === "push") return ["Khoảng kéo (mm)", fmt(a.d)];
+    if (a.kind === "move") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.base)))];
+    const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
+    return ["Chiều dài đoạn (mm)", to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
+  }
+
+  // ---------- picking and snapping ----------
+
+  private screenOf(p: Vec3): { x: number; y: number; behind: boolean } {
+    const v = vec(p).project(this.camera);
+    return { x: ((v.x + 1) / 2) * this.host.clientWidth, y: ((1 - v.y) / 2) * this.host.clientHeight, behind: v.z > 1 };
+  }
+
+  private setRay(x = this.pointer.x, y = this.pointer.y) {
+    this.camera.updateMatrixWorld();
+    this.raycaster.setFromCamera(new THREE.Vector2((x / this.host.clientWidth) * 2 - 1, 1 - (y / this.host.clientHeight) * 2), this.camera);
+  }
+
+  private pickFace(): { solid: Solid; face: FaceId; point: Vec3 } | null {
+    this.setRay();
+    const meshes = this.solidLayer.children.filter((c): c is THREE.Mesh => (c as THREE.Mesh).isMesh);
+    const hits = this.raycaster.intersectObjects(meshes, false);
+    const byId = new Map(this.solids.map((s) => [s.id, s]));
+    const front = hits.filter((h) => h.distance < hits[0].distance + 0.5);
+    const hit = front.findLast((h) => byId.get(h.object.userData.id)?.height === 0) ?? front[0];
+    const solid = hit && byId.get(hit.object.userData.id);
+    if (!solid || hit.faceIndex == null) return null;
+    return { solid, face: (hit.object.userData.faces as FaceId[])[hit.faceIndex], point: arr(hit.point) };
+  }
+
+  private visible(p: Vec3): boolean {
+    const dir = vec(p).sub(this.camera.position);
+    const distance = dir.length();
+    this.raycaster.set(this.camera.position, dir.normalize());
+    const hit = this.raycaster.intersectObjects(this.solidLayer.children.filter((c) => (c as THREE.Mesh).isMesh), false)[0];
+    return !hit || hit.distance > distance - 2;
+  }
+
+  // The corner / midpoint / edge under the cursor, ignoring `skip`ped solids.
+  private findSnap(skip?: Set<string>): Snap | null {
+    const solids = skip ? this.solids.filter((s) => !skip.has(s.id)) : this.solids;
+    const { x, y } = this.pointer;
+    const near = snapPoints(solids)
+      .map((c) => {
+        const s = this.screenOf(c.p);
+        return { ...c, d: s.behind ? Infinity : Math.hypot(s.x - x, s.y - y) };
+      })
+      .filter((c) => c.d <= SNAP_PX)
+      .sort((a, b) => a.rank - b.rank || a.d - b.d);
+    const point = near.find((c) => this.visible(c.p));
+    if (point) return point;
+
+    let best: { p: Vec3; d: number } | null = null;
+    this.setRay();
+    for (const [a, b] of snapSegments(solids)) {
+      const onSegment = new THREE.Vector3();
+      this.raycaster.ray.distanceSqToSegment(vec(a), vec(b), undefined, onSegment);
+      const s = this.screenOf(arr(onSegment));
+      const d = Math.hypot(s.x - x, s.y - y);
+      if (!s.behind && d <= SNAP_PX - 3 && (!best || d < best.d)) best = { p: arr(onSegment), d };
+    }
+    return best && this.visible(best.p) ? { p: best.p, label: "Trên cạnh" } : null;
+  }
+
+  private rayOnPlane(origin: Vec3, normal: Vec3): Vec3 | null {
+    this.setRay();
+    const n = vec(normal);
+    if (Math.abs(this.raycaster.ray.direction.dot(n)) < 0.03) return null;
+    const hit = this.raycaster.ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(n, vec(origin)), new THREE.Vector3());
+    return hit ? arr(hit) : null;
+  }
+
+  // How far along the line (from, dir) the cursor points.
+  private rayOnLine(from: Vec3, dir: Vec3): number | null {
+    this.setRay();
+    const { origin, direction } = this.raycaster.ray;
+    const w = arr(vec(from).sub(origin));
+    const d = arr(direction);
+    const b = dot(dir, d);
+    const denom = 1 - b * b;
+    if (denom < 0.02) return null;
+    return (b * dot(d, w) - dot(dir, w)) / denom;
+  }
+
+  // Where a new shape starts: a snapped point, a face, or the ground.
+  private startPoint(): { plane: Plane; point: Vec3 } | null {
+    const snap = this.findSnap();
+    const face = this.pickFace();
+    if (face) {
+      if (!canPush(face.solid, face.face) || (face.solid.circle && typeof face.face === "number")) return null;
+      const normal = faceNormal(face.solid, face.face);
+      // Keep a snapped corner only if it lies in the face's plane.
+      const point = snap && Math.abs(dot(sub(snap.p, face.point), normal)) < 0.5 ? snap.p : face.point;
+      const plane = planeFrom(point, normal);
+      if (point === face.point) {
+        const q = toPlane(planeFrom([0, 0, 0], normal), point);
+        const base = planeFrom(mul(normal, dot(point, normal)), normal);
+        const rounded = fromPlane(base, [Math.round(q[0] / GRID) * GRID, Math.round(q[1] / GRID) * GRID]);
+        return { plane: planeFrom(rounded, normal), point: rounded };
+      }
+      return { plane, point };
+    }
+    const ground = snap?.p ?? this.rayOnPlane([0, 0, 0], [0, 0, 1]);
+    if (!ground) return null;
+    const point: Vec3 = snap ? ground : [Math.round(ground[0] / GRID) * GRID, Math.round(ground[1] / GRID) * GRID, 0];
+    return { plane: planeFrom(point, [0, 0, 1]), point };
+  }
+
+  // The cursor inside a locked drawing plane, in plane coordinates.
+  private pointOnPlane(plane: Plane): { q: Vec2; snap: Snap | null } | null {
+    const snap = this.findSnap();
+    if (snap) {
+      const q = toPlane(plane, snap.p);
+      return { q: [clean(q[0]), clean(q[1])], snap };
+    }
+    const hit = this.rayOnPlane(plane.origin, plane.n);
+    if (!hit) return null;
+    const q = toPlane(plane, hit);
+    return { q: [Math.round(q[0] / GRID) * GRID, Math.round(q[1] / GRID) * GRID], snap: null };
+  }
+
+  // Next outline point: snapped, or straightened onto an axis when nearly on it.
+  private cursorOnLine(a: Extract<Action, { kind: "line" }>): Vec2 | null {
+    const found = this.pointOnPlane(a.plane);
+    if (!found) return null;
+    const from = a.pts[a.pts.length - 1];
+    const [dx, dy] = [found.q[0] - from[0], found.q[1] - from[1]];
+    if (!found.snap && !this.arcMode) {
+      if (Math.abs(dy) < Math.abs(dx) * 0.07) return [found.q[0], from[1]];
+      if (Math.abs(dx) < Math.abs(dy) * 0.07) return [from[0], found.q[1]];
+    }
+    return found.q;
+  }
+
+  // ---------- pointer ----------
+
+  private preventMenu = (e: Event) => e.preventDefault();
+
+  private track(e: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = e.clientX - rect.left;
+    this.pointer.y = e.clientY - rect.top;
+    this.pointer.inside = true;
+  }
+
+  private handleLeave = () => {
+    this.pointer.inside = false;
+    this.tipEl.style.display = "none";
+    if (!this.action) {
+      this.lastSnap = null;
+      this.drawOverlay();
+    }
+  };
+
+  private handleDown = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    this.track(e);
+    (document.activeElement as HTMLElement | null)?.blur();
+    this.pointer.down = true;
+    this.pointer.downX = this.pointer.x;
+    this.pointer.downY = this.pointer.y;
+    if (this.tool !== "select") this.click();
+  };
+
+  private handleMove = (e: PointerEvent) => {
+    this.track(e);
+    if (this.tool === "select" && this.pointer.down) {
+      this.showBox();
+      return;
+    }
+    // Don't recompute snaps while the view is being turned.
+    if (e.buttons & 6) return;
+    this.hover();
+  };
+
+  private handleUp = (e: PointerEvent) => {
+    if (e.button !== 0 || !this.pointer.down) return;
+    this.track(e);
+    this.pointer.down = false;
+    const dragged = Math.hypot(this.pointer.x - this.pointer.downX, this.pointer.y - this.pointer.downY) > 6;
+    if (this.tool === "select") {
+      this.boxEl.style.display = "none";
+      if (dragged) this.selectInBox(e.shiftKey);
+      else this.selectAt(e.shiftKey);
+      return;
+    }
+    // Press–drag–release works too for two-point operations.
+    if (dragged && this.action && this.action.kind !== "line") this.click();
+  };
+
+  private showBox() {
+    const { x, y, downX, downY } = this.pointer;
+    Object.assign(this.boxEl.style, {
+      display: "block",
+      left: `${Math.min(x, downX)}px`,
+      top: `${Math.min(y, downY)}px`,
+      width: `${Math.abs(x - downX)}px`,
+      height: `${Math.abs(y - downY)}px`,
+    });
+  }
+
+  private selectAt(extend: boolean) {
+    const hit = this.pickFace();
+    if (!extend) this.selection.clear();
+    if (hit) {
+      if (extend && this.selection.has(hit.solid.id)) this.selection.delete(hit.solid.id);
+      else this.selection.add(hit.solid.id);
+    }
+    this.redoWith = null;
+    this.rebuild();
+    this.emit();
+  }
+
+  private selectInBox(extend: boolean) {
+    const { x, y, downX, downY } = this.pointer;
+    const [left, right, top, bottom] = [Math.min(x, downX), Math.max(x, downX), Math.min(y, downY), Math.max(y, downY)];
+    if (!extend) this.selection.clear();
+    for (const s of this.solids) {
+      const inside = solidVertices(s).every((p) => {
+        const q = this.screenOf(p);
+        return !q.behind && q.x >= left && q.x <= right && q.y >= top && q.y <= bottom;
+      });
+      if (inside) this.selection.add(s.id);
+    }
+    this.rebuild();
+    this.emit();
+  }
+
+  private click() {
+    const a = this.action;
+    if (!a) return this.begin();
+    if (a.kind === "line") return this.clickLine(a);
+    this.hover();
+    this.finish();
+  }
+
+  private begin() {
+    this.typed = "";
+    this.redoWith = null;
+    if (this.tool === "rect" || this.tool === "circle" || this.tool === "line") {
+      const start = this.startPoint();
+      if (!start) return;
+      const { plane, point } = start;
+      if (this.tool === "rect") this.action = { kind: "rect", plane, start: point, end: [0, 0] };
+      else if (this.tool === "circle") this.action = { kind: "circle", plane, centre: point, r: 0 };
+      else this.action = { kind: "line", plane, pts: [[0, 0]], soft: [], arcEnd: null };
+    } else if (this.tool === "push") {
+      const hit = this.pickFace();
+      if (!hit || !canPush(hit.solid, hit.face)) return;
+      let normal = faceNormal(hit.solid, hit.face);
+      // A round wall is pushed radially, from the point that was clicked.
+      if (hit.solid.circle && typeof hit.face === "number") {
+        const centre = fromPlane(hit.solid, hit.solid.circle.c);
+        const radial = sub(hit.point, centre);
+        normal = unit(sub(radial, mul(hit.solid.n, dot(radial, hit.solid.n))));
+      }
+      this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
+    } else if (this.tool === "move") {
+      const snap = this.findSnap();
+      const hit = this.pickFace();
+      const under = hit?.solid.id ?? null;
+      if (under && !this.selection.has(under)) this.selection = new Set([under]);
+      if (!this.selection.size) return;
+      const base = snap?.p ?? hit?.point;
+      if (!base) return;
+      this.action = { kind: "move", base, to: base, ids: [...this.selection], axis: null };
+      this.rebuild();
+    }
+    this.hover();
+    this.emit();
+  }
+
+  private clickLine(a: Extract<Action, { kind: "line" }>) {
+    const q = this.cursorOnLine(a);
+    if (!q) return;
+    const last = a.pts[a.pts.length - 1];
+    const closes = (p: Vec2) => a.pts.length > 2 && Math.hypot(p[0], p[1]) < 0.5;
+    if (a.arcEnd) {
+      const arc = arcPoints(last, a.arcEnd, q);
+      const first = a.pts.length;
+      // The points between the arc's ends belong to the curve.
+      a.soft.push(...arc.slice(0, -1).map((_, i) => first + i));
+      a.pts.push(...arc);
+      a.arcEnd = null;
+      if (Math.hypot(a.pts[a.pts.length - 1][0], a.pts[a.pts.length - 1][1]) < 0.5) {
+        a.pts.pop();
+        return this.closeLine();
+      }
+    } else {
+      if (Math.hypot(q[0] - last[0], q[1] - last[1]) < 0.5) return;
+      if (this.arcMode) a.arcEnd = q;
+      else if (closes(q)) return this.closeLine();
+      else a.pts.push(q);
+    }
+    this.typed = "";
+    this.hover();
+    this.emit();
+  }
+
+  private closeLine() {
+    const a = this.action;
+    if (!a || a.kind !== "line") return;
+    let pts = a.pts;
+    let soft = a.soft;
+    if (pts.length < 3 || Math.abs(signedArea(pts)) < 1 || selfIntersects(pts)) return this.cancel();
+    if (signedArea(pts) < 0) {
+      pts = [...pts].reverse();
+      soft = soft.map((i) => pts.length - 1 - i);
+    }
+    this.action = null;
+    this.typed = "";
+    this.addSolid("poly", a.plane, pts, soft);
+    this.drawOverlay();
+  }
+
+  // ---------- preview and commit ----------
+
+  private hover() {
+    this.lastSnap = null;
+    const a = this.action;
+    if (this.tool === "select") return;
+    if (!a) {
+      this.lastSnap = this.findSnap();
+    } else if (a.kind === "rect") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.end = found.q;
+      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "circle") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.r = clean(Math.hypot(found.q[0], found.q[1]));
+      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "line") {
+      this.lastSnap = this.findSnap();
+    } else if (a.kind === "push") {
+      const snap = this.findSnap(new Set([a.id]));
+      if (snap) a.d = clean(dot(sub(snap.p, a.from), a.normal));
+      else {
+        const t = this.rayOnLine(a.from, a.normal);
+        // Looking straight down the pull direction: use vertical mouse travel.
+        const perPixel = vec(a.from).distanceTo(this.camera.position) / this.host.clientHeight / 1.4;
+        a.d = Math.round(t ?? (a.downY - this.pointer.y) * perPixel);
+      }
+      this.lastSnap = snap;
+    } else {
+      const snap = this.findSnap(this.copyMode ? undefined : new Set(a.ids));
+      if (a.axis !== null) {
+        const dir: Vec3 = [0, 0, 0];
+        dir[a.axis] = 1;
+        const t = snap ? dot(sub(snap.p, a.base), dir) : this.rayOnLine(a.base, dir);
+        if (t !== null) a.to = add(a.base, mul(dir, snap ? clean(t) : Math.round(t)));
+      } else {
+        const free = snap?.p ?? this.rayOnPlane(a.base, [0, 0, 1]) ?? this.rayOnPlane(a.base, arr(this.camera.getWorldDirection(new THREE.Vector3())));
+        if (free) a.to = snap ? free : add(a.base, sub(free, a.base).map((x) => Math.round(x / GRID) * GRID) as Vec3);
+      }
+      this.lastSnap = snap;
+    }
+    this.drawOverlay();
+    this.showTip();
+    this.emit();
+  }
+
+  private showTip() {
+    if (!this.lastSnap || !this.pointer.inside) {
+      this.tipEl.style.display = "none";
+      return;
+    }
+    this.tipEl.textContent = this.lastSnap.label;
+    this.tipEl.style.display = "block";
+    this.tipEl.style.left = `${this.pointer.x + 14}px`;
+    this.tipEl.style.top = `${this.pointer.y + 14}px`;
+  }
+
+  // Applies the running operation, using the typed value when there is one.
+  private finish(text = "") {
+    const a = this.action;
+    if (!a || a.kind === "line") return;
+    const numbers = text ? parseNumbers(text) : [];
+    if (numbers.some((x) => !Number.isFinite(x))) return;
+    this.action = null;
+    this.typed = "";
+
+    if (a.kind === "rect") {
+      const sign = (x: number) => (x < 0 ? -1 : 1);
+      const w = numbers.length ? numbers[0] * sign(a.end[0]) : a.end[0];
+      const d = numbers.length ? (numbers[1] ?? numbers[0]) * sign(a.end[1]) : a.end[1];
+      if (Math.abs(w) > 0.5 && Math.abs(d) > 0.5) {
+        const [x0, x1] = [Math.min(0, w), Math.max(0, w)];
+        const [y0, y1] = [Math.min(0, d), Math.max(0, d)];
+        this.addSolid("rect", a.plane, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      }
+    } else if (a.kind === "circle") {
+      const r = numbers.length ? Math.abs(numbers[0]) / 2 : a.r;
+      if (r > 0.5) {
+        this.addSolid("circle", a.plane, circlePoints([0, 0], r), Array.from({ length: 64 }, (_, i) => i), { c: [0, 0], r });
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      }
+    } else if (a.kind === "push") {
+      const d = numbers.length ? numbers[0] * (a.d < 0 ? -1 : 1) : a.d;
+      if (Math.abs(d) > 0.05) {
+        this.commit(this.solids.map((s) => (s.id === a.id ? pushFace(s, a.face, d) : s)));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      }
+    } else {
+      let by = sub(a.to, a.base);
+      if (numbers.length) {
+        let dir = unit(by);
+        if (a.axis !== null && length(by) < 0.5) {
+          dir = [0, 0, 0];
+          dir[a.axis] = 1;
+        }
+        by = mul(dir, numbers[0]);
+      }
+      if (length(by) > 0.05) this.applyMove(a, by, this.copyMode, 1);
+      else this.rebuild();
+    }
+    this.drawOverlay();
+    this.emit();
+  }
+
+  private applyMove(a: Extract<Action, { kind: "move" }>, by: Vec3, copy: boolean, count: number) {
+    const ids = new Set(a.ids);
+    const originals = this.solids.filter((s) => ids.has(s.id));
+    if (copy) {
+      const copies = Array.from({ length: count }, (_, i) => this.clone(originals, mul(by, i + 1))).flat();
+      this.selection = new Set(copies.map((s) => s.id));
+      this.commit([...this.solids, ...copies]);
+    } else {
+      this.commit(this.solids.map((s) => (ids.has(s.id) ? translate(s, by) : s)));
+    }
+    this.allowRetype((text) => {
+      // "x3" / "3x": three copies at the same spacing.
+      const times = /^x?\s*(\d+)\s*x?$/i.exec(text);
+      if (copy && /x/i.test(text) && times) this.applyMove(a, by, true, Math.min(Math.max(Number(times[1]), 1), 50));
+      else {
+        const distance = Number(text);
+        if (Number.isFinite(distance)) this.applyMove(a, mul(unit(by), distance), copy, count);
+        else this.applyMove(a, by, copy, count);
+      }
+    });
+  }
+
+  private allowRetype(apply: (typed: string) => void) {
+    this.redoWith = (text) => {
+      this.undo();
+      this.future.pop();
+      apply(text);
+    };
+    this.emit();
+  }
+
+  private addSolid(kind: Solid["kind"], plane: Plane, pts: Vec2[], soft: number[] = [], circle?: Solid["circle"]) {
+    const solid: Solid = {
+      id: newId(),
+      name: `Khối ${this.counter++}`,
+      kind,
+      origin: plane.origin,
+      u: plane.u,
+      v: plane.v,
+      n: plane.n,
+      pts: pts.map((p): Vec2 => [clean(p[0]), clean(p[1])]),
+      soft,
+      circle,
+      height: 0,
+    };
+    this.selection = new Set([solid.id]);
+    this.commit([...this.solids, solid]);
+  }
+
+  private cancel() {
+    const wasMoving = this.action?.kind === "move";
+    this.action = null;
+    this.typed = "";
+    if (wasMoving) this.rebuild();
+    this.drawOverlay();
+  }
+
+  // ---------- keyboard ----------
+
+  private handleKey = (e: KeyboardEvent) => {
+    const target = e.target as HTMLElement;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+    const key = e.key.toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key !== "Control") this.ctrlAlone = false;
+
+    if (mod && key === "z") {
+      e.preventDefault();
+      return e.shiftKey ? this.redo() : this.undo();
+    }
+    if (mod && key === "y") {
+      e.preventDefault();
+      return this.redo();
+    }
+    if (mod && key === "a") {
+      e.preventDefault();
+      return this.selectAll();
+    }
+    this.ctrlAlone = e.key === "Control";
+    if (mod) return;
+
+    if (e.key === "Escape") {
+      if (this.action) this.cancel();
+      else if (this.tool !== "select") this.tool = "select";
+      else this.selection.clear();
+      this.redoWith = null;
+      this.rebuild();
+      return this.emit();
+    }
+
+    // Typing a size: while drawing, or right after it.
+    const typing = this.action || this.redoWith;
+    if (typing && (/^[0-9.,;\-]$/.test(e.key) || (key === "x" && (this.typed || this.redoWith)))) {
+      e.preventDefault();
+      this.typed += e.key;
+      return this.emit();
+    }
+    if (e.key === "Backspace" && this.typed) {
+      this.typed = this.typed.slice(0, -1);
+      return this.emit();
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      return this.enter();
+    }
+    if (this.action?.kind === "move" && e.key.startsWith("Arrow")) {
+      e.preventDefault();
+      const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
+      this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
+      return this.hover();
+    }
+    if (e.key === "Backspace" && this.action?.kind === "line") {
+      const a = this.action;
+      if (a.arcEnd) a.arcEnd = null;
+      else if (a.pts.length > 1) {
+        a.pts.pop();
+        a.soft = a.soft.filter((i) => i < a.pts.length);
+      } else return this.cancel();
+      return this.hover();
+    }
+    if (!this.action && (e.key === "Delete" || key === "e" || e.key === "Backspace")) return this.removeSelected();
+    if (e.shiftKey && key === "z") return this.setView("iso");
+    if (key === "a" && this.tool === "line") return this.toggleArc();
+    if (key === "q") return this.rotateSelected(2);
+    const tools: Record<string, Tool> = { " ": "select", r: "rect", c: "circle", l: "line", p: "push", m: "move" };
+    if (tools[key]) {
+      e.preventDefault();
+      this.setTool(tools[key]);
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent) => {
+    if (e.key !== "Control" || !this.ctrlAlone || this.tool !== "move") return;
+    this.ctrlAlone = false;
+    this.toggleCopy();
+  };
+
+  private enter() {
+    const text = this.typed.trim();
+    const a = this.action;
+    if (a?.kind === "line") {
+      if (!text) return this.closeLine();
+      const to = this.cursorOnLine(a);
+      const distance = Number(text.replace(",", "."));
+      if (!to || !Number.isFinite(distance)) return;
+      const from = a.pts[a.pts.length - 1];
+      const len = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
+      const next: Vec2 = [clean(from[0] + ((to[0] - from[0]) / len) * distance), clean(from[1] + ((to[1] - from[1]) / len) * distance)];
+      this.typed = "";
+      if (a.pts.length > 2 && Math.hypot(next[0], next[1]) < 0.5) return this.closeLine();
+      a.pts.push(next);
+      return this.hover();
+    }
+    if (a) return this.finish(text);
+    if (this.redoWith && text) {
+      const retype = this.redoWith;
+      this.typed = "";
+      retype(text);
+    }
+  }
+
+  // ---------- drawing the scene ----------
+
+  private clearGroup(group: THREE.Group) {
+    group.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      mesh.geometry?.dispose();
+      (mesh.material as THREE.Material | undefined)?.dispose();
+    });
+    group.clear();
+  }
+
+  private makeLine(points: Vec3[], color: number, onTop = false): THREE.Line {
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points.map(vec)), new THREE.LineBasicMaterial({ color, depthTest: !onTop }));
+    if (onTop) line.renderOrder = 10;
+    return line;
+  }
+
+  private solidObjects(s: Solid, selected: boolean): [THREE.Mesh, THREE.LineSegments] {
+    const n = s.pts.length;
+    const positions: number[] = [];
+    const faces: FaceId[] = [];
+    const tri = (face: FaceId, ...corners: Vec3[]) => {
+      positions.push(...corners.flat());
+      faces.push(face);
+    };
+    const caps = THREE.ShapeUtils.triangulateShape(
+      s.pts.map(([x, y]) => new THREE.Vector2(x, y)),
+      [],
+    );
+    for (const [i, j, k] of caps) {
+      tri("top", ...[i, j, k].map((q) => fromPlane(s, s.pts[q], s.height)));
+      if (s.height > 0) tri("bottom", ...[i, k, j].map((q) => fromPlane(s, s.pts[q], 0)));
+    }
+    if (s.height > 0) {
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const [b0, b1] = [fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[j], 0)];
+        const [t0, t1] = [fromPlane(s, s.pts[i], s.height), fromPlane(s, s.pts[j], s.height)];
+        tri(i, b0, b1, t1);
+        tri(i, b0, t1, t0);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(
+      geometry,
+      new THREE.MeshLambertMaterial({
+        color: selected ? COLORS.selected : COLORS.face,
+        side: THREE.DoubleSide,
+        polygonOffset: true,
+        polygonOffsetFactor: s.height > 0 ? 1 : -1,
+        polygonOffsetUnits: s.height > 0 ? 1 : -4,
+      }),
+    );
+    mesh.userData = { id: s.id, faces };
+
+    const edges: Vec3[] = [];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[j], 0));
+      if (s.height > 0) {
+        edges.push(fromPlane(s, s.pts[i], s.height), fromPlane(s, s.pts[j], s.height));
+        if (!s.soft.includes(i)) edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[i], s.height));
+      }
+    }
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge }),
+    );
+    return [mesh, lines];
+  }
+
+  private rebuild() {
+    this.clearGroup(this.solidLayer);
+    // While moving (not copying) the originals are shown by the preview instead.
+    const hidden = this.action?.kind === "move" && !this.copyMode ? new Set(this.action.ids) : null;
+    for (const s of this.solids) {
+      if (hidden?.has(s.id)) continue;
+      this.solidLayer.add(...this.solidObjects(s, this.selection.has(s.id)));
+    }
+    this.solidLayer.updateMatrixWorld(true);
+  }
+
+  private dotAt(p: Vec3, color: number) {
+    const geometry = new THREE.BufferGeometry().setFromPoints([vec(p)]);
+    const point = new THREE.Points(geometry, new THREE.PointsMaterial({ color, size: 9 * window.devicePixelRatio, sizeAttenuation: false, depthTest: false }));
+    point.renderOrder = 11;
+    this.overlay.add(point);
+  }
+
+  private drawOverlay() {
+    this.clearGroup(this.overlay);
+    const a = this.action;
+    const loop = (plane: Plane, pts: Vec2[], color = COLORS.preview) =>
+      this.overlay.add(this.makeLine([...pts, pts[0]].map((p) => fromPlane(plane, p)), color, true));
+
+    if (a?.kind === "rect") loop(a.plane, [[0, 0], [a.end[0], 0], a.end, [0, a.end[1]]]);
+    if (a?.kind === "circle" && a.r > 0) loop(a.plane, circlePoints([0, 0], a.r));
+    if (a?.kind === "line") {
+      const to = this.cursorOnLine(a);
+      const from = a.pts[a.pts.length - 1];
+      if (a.pts.length > 1) this.overlay.add(this.makeLine(a.pts.map((p) => fromPlane(a.plane, p)), COLORS.preview, true));
+      if (to) {
+        const tail = a.arcEnd ? [from, ...arcPoints(from, a.arcEnd, to)] : [from, to];
+        // Red / green = running along the plane's first / second axis.
+        const color = a.arcEnd ? COLORS.preview : tail[1][1] === from[1] ? COLORS.x : tail[1][0] === from[0] ? COLORS.y : COLORS.preview;
+        this.overlay.add(this.makeLine(tail.map((p) => fromPlane(a.plane, p)), color, true));
+      }
+      this.dotAt(a.plane.origin, COLORS.preview);
+    }
+    if (a?.kind === "push") {
+      const solid = this.solids.find((s) => s.id === a.id);
+      if (solid) {
+        const [mesh, lines] = this.solidObjects(pushFace(solid, a.face, a.d), true);
+        (mesh.material as THREE.MeshLambertMaterial).transparent = true;
+        (mesh.material as THREE.MeshLambertMaterial).opacity = 0.45;
+        this.overlay.add(mesh, lines);
+      }
+    }
+    if (a?.kind === "move") {
+      this.rebuild();
+      const by = sub(a.to, a.base);
+      for (const s of this.solids.filter((s) => a.ids.includes(s.id))) this.overlay.add(...this.solidObjects(translate(s, by), true));
+      const color = a.axis === null ? COLORS.preview : [COLORS.x, COLORS.y, COLORS.z][a.axis];
+      this.overlay.add(this.makeLine([a.base, a.to], color, true));
+      if (a.axis !== null) this.tipEl.textContent = AXIS_NAMES[a.axis];
+    }
+    // Which face "Đẩy/kéo" (or a new shape) would land on.
+    if (!a && this.tool !== "select" && this.tool !== "move" && this.pointer.inside) {
+      const hit = this.pickFace();
+      if (hit && canPush(hit.solid, hit.face)) this.highlight(hit.solid, hit.face);
+    }
+    if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
+  }
+
+  private highlight(solid: Solid, face: FaceId) {
+    const [mesh, lines] = this.solidObjects(solid, false);
+    lines.geometry.dispose();
+    (lines.material as THREE.Material).dispose();
+    const source = mesh.geometry.getAttribute("position");
+    const round = solid.circle && typeof face === "number";
+    const picked: number[] = [];
+    (mesh.userData.faces as FaceId[]).forEach((f, i) => {
+      if (round ? typeof f !== "number" : f !== face) return;
+      for (let k = i * 3; k < i * 3 + 3; k++) picked.push(source.getX(k), source.getY(k), source.getZ(k));
+    });
+    mesh.geometry.dispose();
+    (mesh.material as THREE.Material).dispose();
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(picked, 3));
+    this.overlay.add(
+      new THREE.Mesh(
+        geometry,
+        new THREE.MeshBasicMaterial({ color: COLORS.pick, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false }),
+      ),
+    );
+  }
+
+  private resize() {
+    const { clientWidth: w, clientHeight: h } = this.host;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+}
