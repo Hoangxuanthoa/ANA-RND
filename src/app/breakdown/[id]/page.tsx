@@ -23,12 +23,15 @@ import {
   normalizeEllipseRings,
   type EllipseSample,
 } from "@/lib/breakdown/geometry/ellipseProfileEngine";
+import { buildDAreaBom, buildDDrawing, buildDSolid, buildDSteelFrame } from "@/lib/breakdown/geometry/dShape";
 import { buildEllipseSteelFrame } from "@/lib/breakdown/geometry/ellipseFrameEngine";
 import { computeEllipseHandlePaths } from "@/lib/breakdown/geometry/ellipseHandlePaths";
 import { ringLabel, type ShapeDrawingInput, type ShapeDrawingRow } from "@/lib/breakdown/geometry/drawingEngine";
 import { buildAreaBom, buildEllipseAreaBom, buildOvalAreaBom, buildRectAreaBom, buildSteelBom, type BomAreaRow, type BomSteelRow } from "@/lib/breakdown/geometry/bomEngine";
 import {
   createDefaultMaterial,
+  DEFAULT_D_FRAME,
+  DEFAULT_D_PROFILE,
   DEFAULT_ELLIPSE_FRAME,
   DEFAULT_ELLIPSE_PROFILE,
   DEFAULT_FRAME,
@@ -40,6 +43,7 @@ import {
   DEFAULT_RECT_PROFILE,
   DEFAULT_SCALLOP,
   type EllipseCorner,
+  type DProfileInput,
   type EllipseProfileInput,
   type OvalCorner,
   type OvalProfileInput,
@@ -51,6 +55,8 @@ import { ActionBar } from "@/components/breakdown/studio/ActionBar";
 import { DrawShapeForm } from "@/components/breakdown/studio/DrawShapeForm";
 import { EllipseFrameForm } from "@/components/breakdown/studio/EllipseFrameForm";
 import { EllipseProfileForm } from "@/components/breakdown/studio/EllipseProfileForm";
+import { DFrameForm } from "@/components/breakdown/studio/DFrameForm";
+import { DProfileForm } from "@/components/breakdown/studio/DProfileForm";
 import { ViewPlaceholder } from "@/components/breakdown/studio/FrameViewPlaceholder";
 import { InputModeToggle, type InputMode } from "@/components/breakdown/studio/InputModeToggle";
 import { MaterialForm } from "@/components/breakdown/studio/MaterialForm";
@@ -177,8 +183,13 @@ function migrateProduct(p: ProductState): ProductState {
   const ellipseFrame = { ...DEFAULT_ELLIPSE_FRAME, ...(p.ellipseFrame ?? {}) };
   const ellipsePhotoCurve = p.ellipsePhotoCurve ?? null;
   const ellipsePreLockRings = p.ellipsePreLockRings ?? null;
+  // Products saved before the D shape existed have neither.
+  const dProfile: DProfileInput = p.dProfile ?? structuredClone(DEFAULT_D_PROFILE);
+  const dFrame = { ...DEFAULT_D_FRAME, ...(p.dFrame ?? {}) };
   return {
     ...p,
+    dProfile,
+    dFrame,
     material,
     code,
     rectFrame,
@@ -234,6 +245,9 @@ function createProduct(seq: number): ProductState {
     ellipseProfile: { rings: DEFAULT_ELLIPSE_PROFILE.rings.map((r) => ({ ...r })) },
     ellipsePhotoCurve: null,
     ellipsePreLockRings: null,
+    dProfile: structuredClone(DEFAULT_D_PROFILE),
+    dFrame: { ...DEFAULT_D_FRAME },
+    dBaseManual: [],
     lid: { mode: "none" },
     handle: { ...DEFAULT_HANDLE },
     frame: { ...DEFAULT_FRAME },
@@ -449,9 +463,34 @@ function BreakdownStudio({ id }: { id: string }) {
     return { ...patch, rectProfile: { ...next, base }, baseManual: [...manual] };
   }
 
+  // Same "Đáy theo miệng" for the D shape.
+  function linkDBase(p: ProductState, patch: Partial<ProductState>): Partial<ProductState> {
+    if (!patch.dProfile) return patch;
+    const prev = p.dProfile;
+    const next = patch.dProfile;
+    const manual = new Set(p.dBaseManual ?? []);
+    const base = { ...next.base };
+    for (const k of ["width", "depth", "side"] as const) {
+      if (next.base[k] !== prev.base[k]) manual.add(k);
+      else if (!manual.has(k) && next.mouth[k] !== prev.mouth[k]) base[k] = next.mouth[k];
+    }
+    return { ...patch, dProfile: { ...next, base }, dBaseManual: [...manual] };
+  }
+
+  function relinkDBase() {
+    if (readOnly) return;
+    setProducts((prev) =>
+      prev.map((p) => {
+        if (p.id !== active.id) return p;
+        const { mouth, base } = p.dProfile;
+        return { ...p, dBaseManual: [], dProfile: { ...p.dProfile, base: { ...base, width: mouth.width, depth: mouth.depth, side: mouth.side } } };
+      }),
+    );
+  }
+
   function updateActive(patch: Partial<ProductState>) {
     if (readOnly) return;
-    setProducts((prev) => prev.map((p) => (p.id === active.id ? withSpecEdit(p, linkBase(p, patch)) : p)));
+    setProducts((prev) => prev.map((p) => (p.id === active.id ? withSpecEdit(p, linkDBase(p, linkBase(p, patch))) : p)));
   }
 
   // "⟲ Đáy theo miệng": base length/width back to the mouth's, following again
@@ -649,7 +688,26 @@ function BreakdownStudio({ id }: { id: string }) {
     }
   }, [isEllipse, active.ellipseProfile, active.lid, active.handle, ellipseDenseSamples]);
 
-  const solidResult: SolidLike | null = active.shape === "round" ? result : isRect ? rectResult : isOval ? ovalResult : isEllipse ? ellipseResult : null;
+  const isD = active.shape === "dshape";
+  const { dResult, dError } = useMemo(() => {
+    if (!isD) return { dResult: null, dError: null as string | null };
+    try {
+      return { dResult: buildDSolid(active.dProfile, active.lid), dError: null as string | null };
+    } catch (e) {
+      return { dResult: null, dError: e instanceof Error ? e.message : String(e) };
+    }
+  }, [isD, active.dProfile, active.lid]);
+
+  const { dFrameResult, dFrameError } = useMemo(() => {
+    if (!isD) return { dFrameResult: null, dFrameError: null as string | null };
+    try {
+      return { dFrameResult: buildDSteelFrame(active.dProfile, active.lid, active.frame, active.dFrame), dFrameError: null as string | null };
+    } catch (e) {
+      return { dFrameResult: null, dFrameError: e instanceof Error ? e.message : String(e) };
+    }
+  }, [isD, active.dProfile, active.lid, active.frame, active.dFrame]);
+
+  const solidResult: SolidLike | null = active.shape === "round" ? result : isRect ? rectResult : isOval ? ovalResult : isEllipse ? ellipseResult : isD ? dResult : null;
   // Material-band splitting/ring-tubes only work for Round today (Rect/Oval/
   // Ellipse's own solid geometry has no UV yet — see profileEngine.ts's
   // cylindricalUV comment), so they just get `undefined` and ProductScene
@@ -728,7 +786,7 @@ function BreakdownStudio({ id }: { id: string }) {
   // (see its own comment for the approximation it makes), since no
   // reference formula exists for them.
   const bomSteelTubes =
-    active.shape === "round" ? frameResult?.tubes : isRect ? rectFrameResult?.tubes : isOval ? ovalFrameResult?.tubes : isEllipse ? ellipseFrameResult?.tubes : undefined;
+    active.shape === "round" ? frameResult?.tubes : isRect ? rectFrameResult?.tubes : isOval ? ovalFrameResult?.tubes : isEllipse ? ellipseFrameResult?.tubes : isD ? dFrameResult?.tubes : undefined;
   const bomSteelRows: BomSteelRow[] = useMemo(() => buildSteelBom(bomSteelTubes ?? []), [bomSteelTubes]);
   const bomAreaRows: BomAreaRow[] = useMemo(() => {
     if (active.shape === "round" && result) {
@@ -763,8 +821,9 @@ function BreakdownStudio({ id }: { id: string }) {
         active.lid,
       );
     }
+    if (isD && dResult) return buildDAreaBom(active.dProfile, active.material, active.lid);
     return [];
-  }, [active.shape, result, isRect, active.rectProfile, isOval, ovalResult, active.ovalProfile, isEllipse, ellipseResult, active.ellipseProfile, active.material, active.handle, active.lid]);
+  }, [isD, dResult, active.dProfile, active.shape, result, isRect, active.rectProfile, isOval, ovalResult, active.ovalProfile, isEllipse, ellipseResult, active.ellipseProfile, active.material, active.handle, active.lid]);
   const bomEnabled = bomSteelRows.length > 0 || bomAreaRows.length > 0;
 
   // "Xuất bản vẽ" (2D technical drawing) — one shared ShapeDrawingInput for
@@ -780,6 +839,7 @@ function BreakdownStudio({ id }: { id: string }) {
   // generalization, not an approximation, for the shape (Round) it was
   // originally written for.
   const drawingInput: ShapeDrawingInput | null = useMemo(() => {
+    if (isD) return dResult ? buildDDrawing(active.dProfile) : null;
     if (active.shape === "round") {
       if (!result) return null;
       const rows: ShapeDrawingRow[] = result.samples.map(([r, z]) => ({ zMm: z, halfLengthMm: r, halfWidthMm: r, cornerRMm: 0 }));
@@ -836,14 +896,14 @@ function BreakdownStudio({ id }: { id: string }) {
       };
     }
     return null;
-  }, [active.shape, result, isRect, active.rectProfile, isOval, active.ovalProfile, ovalResult, isEllipse, active.ellipseProfile, ellipseResult]);
+  }, [active.shape, result, isRect, active.rectProfile, isOval, active.ovalProfile, ovalResult, isEllipse, active.ellipseProfile, ellipseResult, isD, dResult, active.dProfile]);
 
   // A product with a lid exports two sheets — "Thân" (no lid tubes) and "Nắp"
   // (the lid alone, see lidBundle) — so the body sheet gets the frame minus
   // its lid members.
   const drawingFrameResult = useMemo(
-    () => frameWithoutLid(active.shape === "round" ? frameResult : isRect ? rectFrameResult : isOval ? ovalFrameResult : isEllipse ? ellipseFrameResult : null),
-    [active.shape, frameResult, isRect, rectFrameResult, isOval, ovalFrameResult, isEllipse, ellipseFrameResult],
+    () => frameWithoutLid(active.shape === "round" ? frameResult : isRect ? rectFrameResult : isOval ? ovalFrameResult : isEllipse ? ellipseFrameResult : isD ? dFrameResult : null),
+    [active.shape, frameResult, isRect, rectFrameResult, isOval, ovalFrameResult, isEllipse, ellipseFrameResult, isD, dFrameResult],
   );
   const lidBundle = useMemo(() => (showDrawing && productHasLid(active) ? buildDrawingBundle(active, "lid") : null), [showDrawing, active]);
 
@@ -855,6 +915,7 @@ function BreakdownStudio({ id }: { id: string }) {
   // A guide-line preview of the handle on the Solid view — same
   // centerlines FrameEngine sweeps into steel tubes, just drawn thin.
   const handlePaths = useMemo(() => {
+    if (isD) return []; // no handles on the D shape yet
     if (isRect) {
       try {
         return computeRectHandlePaths(active.rectProfile.mouth, active.rectProfile.base, active.handle);
@@ -883,9 +944,21 @@ function BreakdownStudio({ id }: { id: string }) {
     } catch {
       return [];
     }
-  }, [isRect, active.rectProfile, isOval, active.ovalProfile, isEllipse, active.ellipseProfile, result, active.handle]);
+  }, [isD, isRect, active.rectProfile, isOval, active.ovalProfile, isEllipse, active.ellipseProfile, result, active.handle]);
 
   const bounds: Bounds3D = useMemo(() => {
+    if (isD) {
+      const { mouth, base, horizontalRings } = active.dProfile;
+      const lidHeight = active.lid.mode === "cover" || active.lid.mode === "flat" ? (active.lid.height ?? 60) : 0;
+      const zs = [mouth.z, base.z, ...horizontalRings.map((r) => r.z)];
+      const widest = Math.max(Math.hypot(mouth.width, mouth.depth), Math.hypot(base.width, base.depth), Math.hypot(active.lid.bottomLength ?? 0, active.lid.bottomWidth ?? 0), 100);
+      return {
+        heightMm: Math.max(...zs, 1) - Math.min(...zs, 0) + lidHeight,
+        radiusMm: widest / 2,
+        minZMm: Math.min(...zs, 0),
+        maxZMm: Math.max(...zs, 0) + lidHeight,
+      };
+    }
     if (isRect) {
       const { mouth, base, horizontalRings } = active.rectProfile;
       const lidHeight = active.lid.mode === "cover" || active.lid.mode === "flat" ? (active.lid.height ?? 60) : 0;
@@ -952,7 +1025,7 @@ function BreakdownStudio({ id }: { id: string }) {
       minZMm: Math.min(...zs, 0),
       maxZMm: Math.max(...zs, 0) + lidHeight,
     };
-  }, [isRect, active.rectProfile, isOval, active.ovalProfile, isEllipse, active.ellipseProfile, active.rings, active.lid]);
+  }, [isD, active.dProfile, isRect, active.rectProfile, isOval, active.ovalProfile, isEllipse, active.ellipseProfile, active.rings, active.lid]);
 
   // Switching TO Square should read as an immediate, visible change — not
   // just hide the width field while leaving a stale, mismatched width in
@@ -1248,6 +1321,17 @@ function BreakdownStudio({ id }: { id: string }) {
                     onUnlockShape={unlockOvalShape}
                   />
                 </>
+              ) : isD ? (
+                <>
+                  {dError && <p className="rounded-lg bg-red-soft px-3 py-2 text-[12.5px] font-semibold text-red">{dError}</p>}
+                  <DProfileForm
+                    profile={active.dProfile}
+                    lid={active.lid}
+                    baseLink={{ follow: true, manual: active.dBaseManual ?? [], onRelink: relinkDBase }}
+                    onChange={(dProfile) => updateActive({ dProfile })}
+                    onChangeLid={(lid) => updateActive({ lid })}
+                  />
+                </>
               ) : isEllipse ? (
                 <>
                   {ellipseError && (
@@ -1298,6 +1382,8 @@ function BreakdownStudio({ id }: { id: string }) {
                 <FrameScene result={ovalFrameResult} bounds={bounds} liftLid={active.lid.mode === "cover"} />
               ) : isEllipse && ellipseFrameResult ? (
                 <FrameScene result={ellipseFrameResult} bounds={bounds} liftLid={active.lid.mode === "cover"} />
+              ) : isD && dFrameResult ? (
+                <FrameScene result={dFrameResult} bounds={bounds} liftLid={active.lid.mode === "cover"} />
               ) : (
                 <ViewPlaceholder
                   title="View khung sắt"
@@ -1308,7 +1394,7 @@ function BreakdownStudio({ id }: { id: string }) {
                         ? (rectFrameError ?? "Shape này sắp có.")
                         : isOval
                           ? (ovalFrameError ?? "Shape này sắp có.")
-                          : (ellipseFrameError ?? "Shape này sắp có.")
+                          : (ellipseFrameError ?? dFrameError ?? "Shape này sắp có.")
                   }
                 />
               )}
@@ -1329,7 +1415,16 @@ function BreakdownStudio({ id }: { id: string }) {
             </div>
           </div>
           <fieldset disabled={readOnly} className="min-h-[160px] min-w-0 flex-1 basis-0 overflow-y-auto border-t border-line bg-surface p-4">
-            {isRect ? (
+            {isD ? (
+              <DFrameForm
+                dFrame={active.dFrame}
+                frame={active.frame}
+                lid={active.lid}
+                hasHorizontalRings={active.dProfile.horizontalRings.length > 0}
+                onChangeDFrame={(dFrame) => updateActive({ dFrame })}
+                onChangeFrame={(frame) => updateActive({ frame })}
+              />
+            ) : isRect ? (
               <RectFrameForm
                 spec={specUi}
                 isSquare={active.shape === "square"}

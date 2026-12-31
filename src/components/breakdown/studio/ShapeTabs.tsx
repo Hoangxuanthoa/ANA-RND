@@ -8,6 +8,7 @@ const SHAPES: { key: ShapeKind; label: string; enabled: boolean }[] = [
   { key: "rectangle", label: "Rectangle", enabled: true },
   { key: "oval", label: "Oval", enabled: true },
   { key: "ellipse", label: "Ellipse", enabled: true },
+  { key: "dshape", label: "Chữ D", enabled: true },
 ];
 
 export function ShapeTabs({ value, onChange }: { value: ShapeKind; onChange: (shape: ShapeKind) => void }) {

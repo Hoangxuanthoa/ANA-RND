@@ -24,6 +24,7 @@ import { computeOvalHandlePaths } from "./geometry/ovalHandlePaths";
 import { buildEllipseProfileSamples, DEFAULT_ELLIPSE_SEGMENTS, ellipsePoints2D, normalizeEllipseRings, type EllipseSample } from "./geometry/ellipseProfileEngine";
 import { buildEllipseSteelFrame } from "./geometry/ellipseFrameEngine";
 import { computeEllipseHandlePaths } from "./geometry/ellipseHandlePaths";
+import { buildDDrawing, buildDSteelFrame, dLidSizes } from "./geometry/dShape";
 import { ringLabel, type ShapeDrawingInput, type ShapeDrawingRow } from "./geometry/drawingEngine";
 import { num } from "./geometry/math";
 import type { MaterialInput, ProductState } from "./geometry/types";
@@ -64,7 +65,12 @@ function buildLidDrawing(product: ProductState, body: ShapeDrawingInput): ShapeD
   const isRect = product.shape === "square" || product.shape === "rectangle";
 
   let topL: number, topW: number, botL: number, botW: number, cornerR = 0;
-  if (product.shape === "round") {
+  if (product.shape === "dshape") {
+    const { top, bottom } = dLidSizes(product.dProfile.mouth, lid);
+    [topL, topW, botL, botW] = [top.width, top.depth, bottom.width, bottom.depth];
+    // The D outline reads its side run from the corner-radius slot.
+    cornerR = top.side;
+  } else if (product.shape === "round") {
     topL = topW = Math.max(num(lid.diameter, mouthL), 0.4);
     botL = botW = cover ? Math.max(num(lid.bottomDiameter, topL), 0.4) : topL;
   } else {
@@ -210,6 +216,9 @@ export function buildDrawingBundle(product: ProductState, part: SheetPart = "bod
         isRound: false,
       };
       handlePaths = computeEllipseHandlePaths(product.ellipseProfile.rings, product.handle);
+    } else if (product.shape === "dshape") {
+      frameResult = buildDSteelFrame(product.dProfile, product.lid, product.frame, product.dFrame);
+      drawing = buildDDrawing(product.dProfile);
     }
   } catch {
     return null;

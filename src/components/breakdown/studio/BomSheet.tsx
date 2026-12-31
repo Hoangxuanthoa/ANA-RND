@@ -263,7 +263,7 @@ export function BomSheet({ productName, productCode, steelRows, areaRows }: BomS
         </button>
       </div>
       <p className="text-[11px] text-text-faint">
-        Giá sắt/m² vật liệu nhập tay tạm thời — sẽ chuyển sang bảng dữ liệu đầu vào dùng chung sau. Diện tích đan cho Square/Rectangle/Oval/Ellipse là công thức tự suy ra (không có công thức gốc để đối chiếu như Round) — nên kiểm tra lại số liệu trước khi dùng chính thức.
+        Giá sắt/m² vật liệu nhập tay tạm thời — sẽ chuyển sang bảng dữ liệu đầu vào dùng chung sau. Diện tích đan cho Square/Rectangle/Oval/Ellipse/Chữ D là công thức tự suy ra (không có công thức gốc để đối chiếu như Round) — nên kiểm tra lại số liệu trước khi dùng chính thức.
       </p>
     </div>
   );

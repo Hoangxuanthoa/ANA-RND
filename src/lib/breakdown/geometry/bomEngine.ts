@@ -385,6 +385,22 @@ export function buildRectAreaBom(
   );
 }
 
+// Any body described by a plan-view outline (see dShape.ts): the caller gives
+// its size at each Z plus that outline's perimeter and area.
+export function buildOutlineAreaBom(
+  mouthZ: number,
+  baseZ: number,
+  baseCap: boolean,
+  material: MaterialInput,
+  handle: HandleInput,
+  lid: GenericLidDims,
+  dimsAtZ: (z: number) => GenericDims,
+  perimeterAt: (length: number, width: number, extra?: number) => number,
+  capAreaAt: (length: number, width: number, extra?: number) => number,
+): BomAreaRow[] {
+  return buildAreaBomGeneric(mouthZ, baseZ, false, baseCap, material, handle, lid, dimsAtZ, perimeterAt, capAreaAt);
+}
+
 export function buildOvalAreaBom(
   samples: Array<[number, number, number]>,
   dimsAtZ: (z: number) => { length: number; width: number },

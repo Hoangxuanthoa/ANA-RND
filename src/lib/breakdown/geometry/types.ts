@@ -45,7 +45,50 @@ export interface LidInput {
   cornerR?: number; // mm, Rect/Square: the lid's own corner rounding — defaults to the mouth's cornerR, editable
 }
 
-export type ShapeKind = "round" | "square" | "rectangle" | "oval" | "ellipse";
+export type ShapeKind = "round" | "square" | "rectangle" | "oval" | "ellipse" | "dshape";
+
+// Đáy/Nắp fill of a free-outline body: straight ribs along one axis, ribs
+// radiating from the centre, or just the rim.
+export type OutlineFill = "length" | "width" | "radial" | "none";
+
+// "Chữ D / Bán nguyệt" — see geometry/dShape.ts.
+export interface DCorner {
+  z: number; // mm
+  width: number; // mm, the flat face
+  depth: number; // mm, flat face → front of the curve
+  side: number; // mm, straight run on each side before the curve
+  cap?: boolean; // close with a flat face — only meaningful on the base
+}
+
+export interface DProfileInput {
+  mouth: DCorner;
+  base: DCorner;
+  horizontalRings: { z: number }[];
+}
+
+export const DEFAULT_D_PROFILE: DProfileInput = {
+  mouth: { z: 500, width: 420, depth: 320, side: 120 },
+  base: { z: 0, width: 420, depth: 320, side: 120, cap: true },
+  horizontalRings: [],
+};
+
+export interface DFrameInput {
+  flatRibCount: number; // on the flat face, between the 2 corner ribs
+  arcRibCount: number; // on the curve, between the 2 corner ribs
+  bottomPattern: OutlineFill;
+  bottomCount: number;
+  lidPattern: OutlineFill;
+  lidCount: number;
+}
+
+export const DEFAULT_D_FRAME: DFrameInput = {
+  flatRibCount: 3,
+  arcRibCount: 7,
+  bottomPattern: "width",
+  bottomCount: 3,
+  lidPattern: "width",
+  lidCount: 3,
+};
 
 // Rectangle/Square profile: unlike Round, the body is ALWAYS just two flat
 // planes per side (mouth rect straight to base rect — "đứng" when they're
@@ -643,6 +686,10 @@ export interface ProductState {
   // Same "Khóa dáng" pair, for Ellipse's own profile.
   ellipsePhotoCurve: { z: number; length: number; width: number }[] | null;
   ellipsePreLockRings: EllipseRingInput[] | null;
+  dProfile: DProfileInput;
+  dFrame: DFrameInput;
+  // Which of the D base's sizes were set by hand and no longer follow the mouth.
+  dBaseManual?: string[];
   lid: LidInput;
   handle: HandleInput;
   frame: FrameInput;
