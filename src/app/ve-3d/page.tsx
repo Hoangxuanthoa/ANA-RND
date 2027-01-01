@@ -14,6 +14,8 @@ const TOOLS: { key: Tool; label: string; action: ActionId }[] = [
   { key: "select", label: "Chọn", action: "tool:select" },
   { key: "rect", label: "Chữ nhật", action: "tool:rect" },
   { key: "circle", label: "Tròn", action: "tool:circle" },
+  { key: "polygon", label: "Đa giác", action: "tool:polygon" },
+  { key: "star", label: "Ngôi sao", action: "tool:star" },
   { key: "line", label: "Đường viền", action: "tool:line" },
   { key: "push", label: "Đẩy / kéo", action: "tool:push" },
   { key: "move", label: "Di chuyển", action: "tool:move" },
@@ -51,6 +53,28 @@ function NumberBox({ label, value, onCommit }: { label: string; value: number; o
         }}
         onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
         className="h-8 w-28 rounded-lg border border-line px-2 text-right text-[13px] focus:border-accent focus:outline-none"
+      />
+    </label>
+  );
+}
+
+// Compact inline stepper for the toolbar (segments/sides/points) — commits
+// on blur or Enter, like NumberBox, but laid out for a single toolbar row.
+function InlineCount({ label, value, onCommit }: { label: string; value: number; onCommit: (v: number) => void }) {
+  return (
+    <label className="flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
+      {label}
+      <input
+        key={value}
+        type="number"
+        step={1}
+        defaultValue={value}
+        onBlur={(e) => {
+          const next = Number(e.target.value);
+          if (e.target.value !== "" && Number.isFinite(next) && next !== value) onCommit(next);
+        }}
+        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+        className="h-8 w-14 rounded-lg border border-line px-2 text-right text-[13px] text-text focus:border-accent focus:outline-none"
       />
     </label>
   );
@@ -95,6 +119,41 @@ function Section({ title, children }: { title: string; children: React.ReactNode
       <span className="text-[11px] font-bold tracking-wide text-text-muted uppercase">{title}</span>
       {children}
     </div>
+  );
+}
+
+// Linear or radial array of the current selection — a small local form, not
+// engine state, since nothing is applied until "Tạo mảng" is pressed.
+function ArraySection({ engine }: { engine: DrawEngine }) {
+  const [mode, setMode] = useState<"linear" | "radial">("linear");
+  const [axis, setAxis] = useState<0 | 1 | 2>(0);
+  const [spacing, setSpacing] = useState(100);
+  const [angle, setAngle] = useState(360);
+  const [count, setCount] = useState(6);
+
+  return (
+    <Section title="Sao chép mảng (Array)">
+      <div className="grid grid-cols-2 gap-1.5">
+        <ToolButton active={mode === "linear"} onClick={() => setMode("linear")}>Thẳng hàng</ToolButton>
+        <ToolButton active={mode === "radial"} onClick={() => setMode("radial")}>Vòng tròn</ToolButton>
+      </div>
+      <div className="grid grid-cols-3 gap-1.5">
+        {AXES.map((name, i) => (
+          <ToolButton key={name} active={axis === i} onClick={() => setAxis(i as 0 | 1 | 2)}>
+            Trục {name}
+          </ToolButton>
+        ))}
+      </div>
+      {mode === "linear" ? (
+        <NumberBox label="Khoảng cách (mm)" value={spacing} onCommit={setSpacing} />
+      ) : (
+        <NumberBox label="Tổng góc (độ)" value={angle} onCommit={setAngle} />
+      )}
+      <NumberBox label="Số lượng" value={count} onCommit={(v) => setCount(Math.max(2, Math.round(v)))} />
+      <ToolButton onClick={() => (mode === "linear" ? engine.arrayLinear(axis, spacing, count) : engine.arrayRadial(axis, angle, count))}>
+        Tạo mảng
+      </ToolButton>
+    </Section>
   );
 }
 
@@ -168,6 +227,7 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
           <ToolButton onClick={() => engine.removeSelected()}>Xoá</ToolButton>
         </div>
       </Section>
+      <ArraySection engine={engine} />
     </>
   );
 }
@@ -205,6 +265,15 @@ export default function DrawPage() {
             {t.label} <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts[t.action] ?? null)}</span>
           </ToolButton>
         ))}
+        {state?.tool === "circle" && (
+          <InlineCount label="Số đoạn" value={state.circleSegments} onCommit={(v) => engine?.setCircleSegments(v)} />
+        )}
+        {state?.tool === "polygon" && (
+          <InlineCount label="Số cạnh" value={state.polygonSides} onCommit={(v) => engine?.setPolygonSides(v)} />
+        )}
+        {state?.tool === "star" && (
+          <InlineCount label="Số cánh" value={state.starPoints} onCommit={(v) => engine?.setStarPoints(v)} />
+        )}
         {state?.tool === "line" && (
           <ToolButton active={state.arc} onClick={() => engine?.toggleArc()}>
             Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts.toggleArc ?? null)}</span>

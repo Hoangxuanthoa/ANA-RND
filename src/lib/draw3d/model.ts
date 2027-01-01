@@ -17,7 +17,11 @@ export interface Solid {
   n: Vec3;
   pts: Vec2[]; // closed outline in (u, v), counter-clockwise
   soft: number[]; // outline vertices that are inside a curve (no edge, no snap)
-  circle?: { c: Vec2; r: number };
+  circle?: { c: Vec2; r: number; segments?: number }; // segments: undefined = the default 64
+  // Present for a Polygon/Star-tool outline (kind stays "poly") so a later
+  // resize regenerates a clean regular shape instead of just bbox-scaling
+  // the stored points. `star` absent = regular polygon; present = star.
+  regular?: { c: Vec2; sides: number; star?: { innerRatio: number } };
   height: number; // >= 0; 0 = a flat face not pulled yet
 }
 
@@ -36,7 +40,7 @@ export const unit = (a: Vec3): Vec3 => {
 };
 // Trims floating point noise so repeated moves/rotations stay on whole numbers.
 export const clean = (x: number) => Math.round(x * 1000) / 1000;
-const cleanVec = (a: Vec3): Vec3 => [clean(a[0]), clean(a[1]), clean(a[2])];
+export const cleanVec = (a: Vec3): Vec3 => [clean(a[0]), clean(a[1]), clean(a[2])];
 
 export interface Plane {
   origin: Vec3;
@@ -82,6 +86,23 @@ export function selfIntersects(pts: Vec2[]): boolean {
 export function circlePoints(c: Vec2, r: number, segments = 64): Vec2[] {
   return Array.from({ length: segments }, (_, i): Vec2 => {
     const a = (2 * Math.PI * i) / segments;
+    return [c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)];
+  });
+}
+
+// Regular polygon, `sides` >= 3, first vertex on the +u axis (angle 0) —
+// same convention as circlePoints.
+export function polygonPoints(c: Vec2, r: number, sides: number): Vec2[] {
+  return circlePoints(c, r, Math.max(3, Math.round(sides)));
+}
+
+// Star with `points` spikes, alternating an outer and inner radius — 2×
+// `points` vertices total, first (outer) vertex on the +u axis.
+export function starPoints(c: Vec2, outerR: number, innerR: number, points: number): Vec2[] {
+  const n = Math.max(3, Math.round(points));
+  return Array.from({ length: n * 2 }, (_, i): Vec2 => {
+    const a = (Math.PI * i) / n;
+    const r = i % 2 === 0 ? outerR : innerR;
     return [c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)];
   });
 }
@@ -186,7 +207,14 @@ export function pushFace(s: Solid, face: FaceId, d: number): Solid {
 // Sets the outline's size along u and v, keeping its lower-left corner.
 export function resizeOutline(s: Solid, width: number, depth: number): Solid {
   if (!(width > 0) || !(depth > 0)) return s;
-  if (s.kind === "circle" && s.circle) return { ...s, circle: { c: s.circle.c, r: width / 2 }, pts: circlePoints(s.circle.c, width / 2) };
+  if (s.kind === "circle" && s.circle) {
+    return { ...s, circle: { ...s.circle, r: width / 2 }, pts: circlePoints(s.circle.c, width / 2, s.circle.segments) };
+  }
+  if (s.regular) {
+    const r = width / 2;
+    const pts = s.regular.star ? starPoints(s.regular.c, r, r * s.regular.star.innerRatio, s.regular.sides) : polygonPoints(s.regular.c, r, s.regular.sides);
+    return { ...s, pts };
+  }
   const [w, d] = outlineSize(s);
   const x0 = Math.min(...s.pts.map((p) => p[0]));
   const y0 = Math.min(...s.pts.map((p) => p[1]));
@@ -207,6 +235,31 @@ export function rotate90(solids: Solid[], axis: 0 | 1 | 2): Solid[] {
   const turned = solids.map((s) => ({ ...s, origin: cleanVec(add(centre, turn(sub(s.origin, centre)))), u: turn(s.u), v: turn(s.v), n: turn(s.n) }));
   const after = boundsOf(turned)!;
   return turned.map((s) => translate(s, [0, 0, box.min[2] - after.min[2]]));
+}
+
+// Rodrigues' rotation formula: rotates point `p` by `angleDeg` around the
+// line through `centre` with direction `axis`. Used by the radial Array (any
+// angle, any centre) — `rotate90` above only covers 90° turns around a world
+// axis through the group's own centre, which Array can't assume.
+export function rotateAroundAxis(p: Vec3, centre: Vec3, axis: Vec3, angleDeg: number): Vec3 {
+  const a = unit(axis);
+  const rad = (angleDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const v = sub(p, centre);
+  const rotated = add(add(mul(v, cos), mul(cross(a, v), sin)), mul(a, dot(a, v) * (1 - cos)));
+  return add(centre, rotated);
+}
+
+export function rotateSolidsByAngle(solids: Solid[], centre: Vec3, axis: Vec3, angleDeg: number): Solid[] {
+  const zero: Vec3 = [0, 0, 0];
+  return solids.map((s) => ({
+    ...s,
+    origin: cleanVec(rotateAroundAxis(s.origin, centre, axis, angleDeg)),
+    u: unit(rotateAroundAxis(s.u, zero, axis, angleDeg)),
+    v: unit(rotateAroundAxis(s.v, zero, axis, angleDeg)),
+    n: unit(rotateAroundAxis(s.n, zero, axis, angleDeg)),
+  }));
 }
 
 export interface SnapPoint {

@@ -20,6 +20,8 @@ export type ActionId =
   | "tool:select"
   | "tool:rect"
   | "tool:circle"
+  | "tool:polygon"
+  | "tool:star"
   | "tool:line"
   | "tool:push"
   | "tool:move"
@@ -44,6 +46,8 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   "tool:select": "Công cụ: Chọn",
   "tool:rect": "Công cụ: Chữ nhật",
   "tool:circle": "Công cụ: Tròn",
+  "tool:polygon": "Công cụ: Đa giác",
+  "tool:star": "Công cụ: Ngôi sao",
   "tool:line": "Công cụ: Đường viền",
   "tool:push": "Công cụ: Đẩy / kéo",
   "tool:move": "Công cụ: Di chuyển",
@@ -58,7 +62,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
 
 // Order shown in the settings panel.
 export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
-  { title: "Công cụ", actions: ["tool:select", "tool:rect", "tool:circle", "tool:line", "tool:push", "tool:move"] },
+  { title: "Công cụ", actions: ["tool:select", "tool:rect", "tool:circle", "tool:polygon", "tool:star", "tool:line", "tool:push", "tool:move"] },
   { title: "Thao tác", actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso", "toggleArc"] },
 ];
 
@@ -66,6 +70,8 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   "tool:select": { key: " " },
   "tool:rect": { key: "r" },
   "tool:circle": { key: "c" },
+  "tool:polygon": { key: "g" },
+  "tool:star": { key: "s" },
   "tool:line": { key: "l" },
   "tool:push": { key: "p" },
   "tool:move": { key: "m" },

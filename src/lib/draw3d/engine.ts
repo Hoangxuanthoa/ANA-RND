@@ -16,14 +16,17 @@ import {
   length,
   mul,
   planeFrom,
+  polygonPoints,
   pushFace,
   resizeOutline,
   rotate90,
+  rotateSolidsByAngle,
   selfIntersects,
   signedArea,
   snapPoints,
   snapSegments,
   solidVertices,
+  starPoints,
   sub,
   toPlane,
   translate,
@@ -36,13 +39,16 @@ import {
 } from "./model";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
-export type Tool = "select" | "rect" | "circle" | "line" | "push" | "move";
+export type Tool = "select" | "rect" | "circle" | "polygon" | "star" | "line" | "push" | "move";
 export type ViewName = "iso" | "top" | "front" | "right";
+type RegularShape = "circle" | "polygon" | "star";
 
 const TOOL_ACTIONS: Partial<Record<ActionId, Tool>> = {
   "tool:select": "select",
   "tool:rect": "rect",
   "tool:circle": "circle",
+  "tool:polygon": "polygon",
+  "tool:star": "star",
   "tool:line": "line",
   "tool:push": "push",
   "tool:move": "move",
@@ -61,6 +67,9 @@ export interface EngineState {
   canUndo: boolean;
   canRedo: boolean;
   shortcuts: ShortcutMap;
+  polygonSides: number;
+  starPoints: number;
+  circleSegments: number;
 }
 
 interface Snap {
@@ -70,7 +79,7 @@ interface Snap {
 
 type Action =
   | { kind: "rect"; plane: Plane; start: Vec3; end: Vec2 }
-  | { kind: "circle"; plane: Plane; centre: Vec3; r: number }
+  | { kind: "circle"; plane: Plane; centre: Vec3; r: number; shape: RegularShape; sides: number }
   | { kind: "line"; plane: Plane; pts: Vec2[]; soft: number[]; arcEnd: Vec2 | null }
   | { kind: "push"; id: string; face: FaceId; from: Vec3; normal: Vec3; d: number; downY: number }
   | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null };
@@ -111,6 +120,9 @@ export class DrawEngine {
   private ctrlAlone = false;
   private counter = 1;
   private shortcuts: ShortcutMap = loadShortcuts();
+  private polygonSideCount = 6;
+  private starPointCount = 5;
+  private circleSegmentCount = 64;
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -278,6 +290,36 @@ export class DrawEngine {
     this.commit(this.solids.map((s) => turned.get(s.id) ?? s));
   }
 
+  // Linear array: `count` objects total (the original plus count-1 copies),
+  // `spacing` mm apart along a world axis.
+  arrayLinear(axis: 0 | 1 | 2, spacing: number, count: number) {
+    const chosen = this.chosen();
+    if (!chosen.length || count < 2 || !Number.isFinite(spacing)) return;
+    const by: Vec3 = [0, 0, 0];
+    by[axis] = spacing;
+    const copies = Array.from({ length: count - 1 }, (_, i) => this.clone(chosen, mul(by, i + 1))).flat();
+    this.selection = new Set([...chosen.map((s) => s.id), ...copies.map((c) => c.id)]);
+    this.commit([...this.solids, ...copies]);
+  }
+
+  // Radial array: `count` objects total, spread evenly over `totalAngleDeg`
+  // (360 = a full ring) around the selection's own bounding-box centre.
+  arrayRadial(axis: 0 | 1 | 2, totalAngleDeg: number, count: number) {
+    const chosen = this.chosen();
+    const box = boundsOf(chosen);
+    if (!chosen.length || !box || count < 2 || !Number.isFinite(totalAngleDeg)) return;
+    const centre = mul(add(box.min, box.max), 0.5);
+    const dir: Vec3 = [0, 0, 0];
+    dir[axis] = 1;
+    const step = totalAngleDeg / count;
+    const copies: Solid[] = [];
+    for (let i = 1; i < count; i++) {
+      copies.push(...rotateSolidsByAngle(chosen, centre, dir, step * i).map((s) => ({ ...s, id: newId() })));
+    }
+    this.selection = new Set([...chosen.map((s) => s.id), ...copies.map((c) => c.id)]);
+    this.commit([...this.solids, ...copies]);
+  }
+
   rename(id: string, name: string) {
     this.commit(this.solids.map((s) => (s.id === id ? { ...s, name } : s)));
   }
@@ -319,6 +361,23 @@ export class DrawEngine {
   setShortcuts(map: ShortcutMap) {
     this.shortcuts = map;
     saveShortcuts(map);
+    this.emit();
+  }
+
+  // Sides/points used for the NEXT polygon/star drawn — an already-placed
+  // one keeps its own count (stored on the solid's `regular` field).
+  setPolygonSides(n: number) {
+    this.polygonSideCount = Math.min(Math.max(Math.round(n), 3), 48);
+    this.emit();
+  }
+
+  setStarPoints(n: number) {
+    this.starPointCount = Math.min(Math.max(Math.round(n), 3), 24);
+    this.emit();
+  }
+
+  setCircleSegments(n: number) {
+    this.circleSegmentCount = Math.min(Math.max(Math.round(n), 3), 128);
     this.emit();
   }
 
@@ -370,6 +429,9 @@ export class DrawEngine {
       canUndo: this.past.length > 0,
       canRedo: this.future.length > 0,
       shortcuts: this.shortcuts,
+      polygonSides: this.polygonSideCount,
+      starPoints: this.starPointCount,
+      circleSegments: this.circleSegmentCount,
     });
   }
 
@@ -382,6 +444,10 @@ export class DrawEngine {
         return a ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter." : "Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối).";
       case "circle":
         return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : "Bấm tâm hình tròn.";
+      case "polygon":
+        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải).`;
+      case "star":
+        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải).`;
       case "line":
         if (!a) return "Bấm điểm đầu của đường viền.";
         if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
@@ -639,12 +705,14 @@ export class DrawEngine {
   private begin() {
     this.typed = "";
     this.redoWith = null;
-    if (this.tool === "rect" || this.tool === "circle" || this.tool === "line") {
+    if (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line") {
       const start = this.startPoint();
       if (!start) return;
       const { plane, point } = start;
       if (this.tool === "rect") this.action = { kind: "rect", plane, start: point, end: [0, 0] };
-      else if (this.tool === "circle") this.action = { kind: "circle", plane, centre: point, r: 0 };
+      else if (this.tool === "circle") this.action = { kind: "circle", plane, centre: point, r: 0, shape: "circle", sides: 0 };
+      else if (this.tool === "polygon") this.action = { kind: "circle", plane, centre: point, r: 0, shape: "polygon", sides: this.polygonSideCount };
+      else if (this.tool === "star") this.action = { kind: "circle", plane, centre: point, r: 0, shape: "star", sides: this.starPointCount };
       else this.action = { kind: "line", plane, pts: [[0, 0]], soft: [], arcEnd: null };
     } else if (this.tool === "push") {
       const hit = this.pickFace();
@@ -797,7 +865,14 @@ export class DrawEngine {
     } else if (a.kind === "circle") {
       const r = numbers.length ? Math.abs(numbers[0]) / 2 : a.r;
       if (r > 0.5) {
-        this.addSolid("circle", a.plane, circlePoints([0, 0], r), Array.from({ length: 64 }, (_, i) => i), { c: [0, 0], r });
+        if (a.shape === "circle") {
+          const n = this.circleSegmentCount;
+          this.addSolid("circle", a.plane, circlePoints([0, 0], r, n), Array.from({ length: n }, (_, i) => i), { c: [0, 0], r, segments: n });
+        } else if (a.shape === "polygon") {
+          this.addSolid("poly", a.plane, polygonPoints([0, 0], r, a.sides), [], undefined, { c: [0, 0], sides: a.sides });
+        } else {
+          this.addSolid("poly", a.plane, starPoints([0, 0], r, r * 0.5, a.sides), [], undefined, { c: [0, 0], sides: a.sides, star: { innerRatio: 0.5 } });
+        }
         this.allowRetype((t) => {
           this.action = a;
           this.finish(t);
@@ -860,7 +935,7 @@ export class DrawEngine {
     this.emit();
   }
 
-  private addSolid(kind: Solid["kind"], plane: Plane, pts: Vec2[], soft: number[] = [], circle?: Solid["circle"]) {
+  private addSolid(kind: Solid["kind"], plane: Plane, pts: Vec2[], soft: number[] = [], circle?: Solid["circle"], regular?: Solid["regular"]) {
     const solid: Solid = {
       id: newId(),
       name: `Khối ${this.counter++}`,
@@ -872,6 +947,7 @@ export class DrawEngine {
       pts: pts.map((p): Vec2 => [clean(p[0]), clean(p[1])]),
       soft,
       circle,
+      regular,
       height: 0,
     };
     this.selection = new Set([solid.id]);
@@ -1098,7 +1174,15 @@ export class DrawEngine {
       this.overlay.add(this.makeLine([...pts, pts[0]].map((p) => fromPlane(plane, p)), color, true));
 
     if (a?.kind === "rect") loop(a.plane, [[0, 0], [a.end[0], 0], a.end, [0, a.end[1]]]);
-    if (a?.kind === "circle" && a.r > 0) loop(a.plane, circlePoints([0, 0], a.r));
+    if (a?.kind === "circle" && a.r > 0) {
+      const pts =
+        a.shape === "circle"
+          ? circlePoints([0, 0], a.r, this.circleSegmentCount)
+          : a.shape === "polygon"
+            ? polygonPoints([0, 0], a.r, a.sides)
+            : starPoints([0, 0], a.r, a.r * 0.5, a.sides);
+      loop(a.plane, pts);
+    }
     if (a?.kind === "line") {
       const to = this.cursorOnLine(a);
       const from = a.pts[a.pts.length - 1];
