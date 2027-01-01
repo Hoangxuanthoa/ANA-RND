@@ -132,7 +132,7 @@ export class DrawEngine {
   private shortcuts: ShortcutMap = loadShortcuts();
   private polygonSideCount = 6;
   private starPointCount = 5;
-  private circleSegmentCount = 64;
+  private circleSegmentCount = 50;
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -343,12 +343,17 @@ export class DrawEngine {
     this.commit(this.solids.map((s) => (s.id === id ? { ...s, name } : s)));
   }
 
-  // The lower corner stays put, so a longer side always grows towards +X/+Y/+Z.
+  // The lower corner stays put so a longer side always grows towards
+  // +X/+Y/+Z — EXCEPT a circle/polygon/star, which is centred instead: its
+  // own centre (not a corner) is what the person clicked and expects to
+  // stay fixed, like SketchUp. resizeOutline already regenerates those
+  // around the same local centre, so they just skip the corner re-anchor.
   setSize(id: string, width: number, depth: number, height: number) {
     this.commit(
       this.solids.map((s) => {
         if (s.id !== id) return s;
         const resized = { ...resizeOutline(s, width, depth), height: Math.max(clean(height) || 0, 0) };
+        if (s.circle || s.regular) return resized;
         return translate(resized, sub(boundsOf([s])!.min, boundsOf([resized])!.min));
       }),
     );
@@ -496,11 +501,15 @@ export class DrawEngine {
       case "rect":
         return a ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter." : "Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối).";
       case "circle":
-        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : "Bấm tâm hình tròn.";
+        return a ? "Bấm để chốt, hoặc gõ bán kính rồi Enter." : "Bấm tâm hình tròn.";
       case "polygon":
-        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải).`;
+        return a
+          ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cạnh,bán kính”, vd 8,150).`
+          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải, hoặc gõ trước khi chốt).`;
       case "star":
-        return a ? "Bấm để chốt, hoặc gõ đường kính rồi Enter." : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải).`;
+        return a
+          ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cánh,bán kính”, vd 8,150).`
+          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải, hoặc gõ trước khi chốt).`;
       case "line":
         if (!a) return "Bấm điểm đầu của đường viền.";
         if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
@@ -518,7 +527,7 @@ export class DrawEngine {
     const a = this.action;
     if (!a) return ["Số đo", ""];
     if (a.kind === "rect") return ["Dài × rộng (mm)", `${fmt(Math.abs(a.end[0]))} × ${fmt(Math.abs(a.end[1]))}`];
-    if (a.kind === "circle") return ["Đường kính (mm)", fmt(a.r * 2)];
+    if (a.kind === "circle") return ["Bán kính (mm)", fmt(a.r)];
     if (a.kind === "push") return ["Khoảng kéo (mm)", fmt(a.d)];
     if (a.kind === "move") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.base)))];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
@@ -916,15 +925,21 @@ export class DrawEngine {
         });
       }
     } else if (a.kind === "circle") {
-      const r = numbers.length ? Math.abs(numbers[0]) / 2 : a.r;
+      // Typed numbers are a RADIUS (not diameter) — for Polygon/Star, typing
+      // TWO numbers is "số cạnh,bán kính" (sides first, radius second); one
+      // number alone is just the radius, keeping whatever side/point count
+      // is already set (toolbar default, or a previous retype).
+      const typedR = a.shape === "circle" ? numbers[0] : numbers.length >= 2 ? numbers[1] : numbers[0];
+      const r = Math.abs(typedR ?? a.r);
+      const sides = a.shape === "circle" ? 0 : Math.round(numbers.length >= 2 ? numbers[0] : a.sides);
       if (r > 0.5) {
         if (a.shape === "circle") {
           const n = this.circleSegmentCount;
           this.addSolid("circle", a.plane, circlePoints([0, 0], r, n), Array.from({ length: n }, (_, i) => i), { c: [0, 0], r, segments: n });
         } else if (a.shape === "polygon") {
-          this.addSolid("poly", a.plane, polygonPoints([0, 0], r, a.sides), [], undefined, { c: [0, 0], r, sides: a.sides });
+          this.addSolid("poly", a.plane, polygonPoints([0, 0], r, sides), [], undefined, { c: [0, 0], r, sides });
         } else {
-          this.addSolid("poly", a.plane, starPoints([0, 0], r, r * 0.5, a.sides), [], undefined, { c: [0, 0], r, sides: a.sides, star: { innerRatio: 0.5 } });
+          this.addSolid("poly", a.plane, starPoints([0, 0], r, r * 0.5, sides), [], undefined, { c: [0, 0], r, sides, star: { innerRatio: 0.5 } });
         }
         this.allowRetype((t) => {
           this.action = a;
@@ -1148,7 +1163,7 @@ export class DrawEngine {
 
   // Used for the negative half of each "infinite" axis (SketchUp dashes the
   // negative direction). dashSize/gapSize are in world mm.
-  private makeDashedLine(points: Vec3[], color: number, dashSize = 60, gapSize = 40): THREE.Line {
+  private makeDashedLine(points: Vec3[], color: number, dashSize = 35, gapSize = 25): THREE.Line {
     const line = new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(points.map(vec)),
       new THREE.LineDashedMaterial({ color, dashSize, gapSize }),
