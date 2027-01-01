@@ -3,7 +3,6 @@
 // "Vẽ 3D" — trial version of free drawing (draw a flat shape, pull it into a
 // block). The drawing lives in this browser only; nothing goes to the server.
 import { useEffect, useRef, useState } from "react";
-import { PanelRightClose, PanelRightOpen, Redo2, Settings, Undo2 } from "lucide-react";
 import { TopNav } from "@/components/TopNav";
 import { useRole } from "@/components/RoleProvider";
 import { DrawEngine, type EngineState } from "@/lib/draw3d/engine";
@@ -240,7 +239,54 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
 // Text buttons, not icons: these are commands/menus, not drawing tools —
 // only the left rail (actual drawing tools) is icon-only per anh Henry's
 // request.
-function CommandBar({
+// One top-level entry in the menu bar (e.g. "Sửa") — the dropdown under it
+// opens on click, and (while ANY menu is open) switches on hover over
+// another entry, same as SketchUp/most desktop apps' menu bars.
+function MenuEntry({
+  label,
+  open,
+  onOpen,
+  onHoverSwitch,
+  children,
+}: {
+  label: string;
+  open: boolean;
+  onOpen: () => void;
+  onHoverSwitch: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="relative" onMouseEnter={onHoverSwitch}>
+      <button
+        type="button"
+        onClick={onOpen}
+        className={`h-7 rounded-md px-2.5 text-[13px] font-semibold ${open ? "bg-accent-soft text-accent-soft-text" : "text-text hover:bg-bg"}`}
+      >
+        {label}
+      </button>
+      {open && <div className="absolute left-0 top-full z-30 mt-1 min-w-[210px] rounded-lg border border-line bg-surface py-1 shadow-lg">{children}</div>}
+    </div>
+  );
+}
+
+function MenuItem({ onClick, disabled, shortcut, children }: { onClick: () => void; disabled?: boolean; shortcut?: string; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="flex w-full items-center justify-between gap-6 px-3 py-1.5 text-left text-[13px] text-text hover:bg-bg disabled:opacity-40 disabled:hover:bg-transparent"
+    >
+      <span>{children}</span>
+      {shortcut && <span className="text-[11px] font-medium text-text-faint">{shortcut}</span>}
+    </button>
+  );
+}
+
+// The SketchUp-style menu bar under the global nav: "các phần chức năng
+// chính" as a proper dropdown menu bar (Tệp/Sửa/Camera/Cửa sổ), not a row
+// of loose command buttons.
+function MenuBar({
   state,
   engine,
   showPanel,
@@ -255,34 +301,51 @@ function CommandBar({
   onOpenShortcuts: () => void;
   onOpenToolVisibility: () => void;
 }) {
+  const [open, setOpen] = useState<string | null>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) setOpen(null);
+    };
+    window.addEventListener("mousedown", onDocDown);
+    return () => window.removeEventListener("mousedown", onDocDown);
+  }, [open]);
+
+  const run = (fn: () => void) => {
+    fn();
+    setOpen(null);
+  };
+
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-surface px-3 py-2">
-      <ToolButton title={describeBinding(state?.shortcuts.undo ?? null)} disabled={!state?.canUndo} onClick={() => engine?.undo()}>
-        <Undo2 size={15} className="inline -mt-0.5 mr-1" />
-        Hoàn tác
-      </ToolButton>
-      <ToolButton title={describeBinding(state?.shortcuts.redo ?? null)} disabled={!state?.canRedo} onClick={() => engine?.redo()}>
-        <Redo2 size={15} className="inline -mt-0.5 mr-1" />
-        Làm lại
-      </ToolButton>
-      <span className="mx-1 h-6 w-px bg-line" />
-      <ToolButton title={describeBinding(state?.shortcuts.viewIso ?? null)} onClick={() => engine?.setView("iso")}>Iso</ToolButton>
-      <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
-      <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
-      <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
-      <span className="ml-auto" />
-      <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
-      <ToolButton title="Hiện / ẩn công cụ ở khay trái" onClick={onOpenToolVisibility}>
-        <Settings size={15} className="inline -mt-0.5 mr-1" />
-        Công cụ
-      </ToolButton>
-      <ToolButton title="Cài đặt phím tắt" onClick={onOpenShortcuts}>
-        <Settings size={15} className="inline -mt-0.5 mr-1" />
-        Phím tắt
-      </ToolButton>
-      <ToolButton title={showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"} onClick={onTogglePanel}>
-        {showPanel ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
-      </ToolButton>
+    <div ref={barRef} className="flex items-center gap-0.5 border-b border-line bg-surface px-2 py-1">
+      <MenuEntry label="Tệp" open={open === "file"} onOpen={() => setOpen(open === "file" ? null : "file")} onHoverSwitch={() => open && setOpen("file")}>
+        <MenuItem onClick={() => run(() => engine?.clearAll())} disabled={!state?.solids.length}>
+          Bản vẽ mới
+        </MenuItem>
+      </MenuEntry>
+      <MenuEntry label="Sửa" open={open === "edit"} onOpen={() => setOpen(open === "edit" ? null : "edit")} onHoverSwitch={() => open && setOpen("edit")}>
+        <MenuItem onClick={() => run(() => engine?.undo())} disabled={!state?.canUndo} shortcut={describeBinding(state?.shortcuts.undo ?? null)}>
+          Hoàn tác
+        </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.redo())} disabled={!state?.canRedo} shortcut={describeBinding(state?.shortcuts.redo ?? null)}>
+          Làm lại
+        </MenuItem>
+      </MenuEntry>
+      <MenuEntry label="Camera" open={open === "camera"} onOpen={() => setOpen(open === "camera" ? null : "camera")} onHoverSwitch={() => open && setOpen("camera")}>
+        <MenuItem onClick={() => run(() => engine?.setView("iso"))} shortcut={describeBinding(state?.shortcuts.viewIso ?? null)}>
+          Iso
+        </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.setView("top"))}>Trên</MenuItem>
+        <MenuItem onClick={() => run(() => engine?.setView("front"))}>Trước</MenuItem>
+        <MenuItem onClick={() => run(() => engine?.setView("right"))}>Phải</MenuItem>
+      </MenuEntry>
+      <MenuEntry label="Cửa sổ" open={open === "window"} onOpen={() => setOpen(open === "window" ? null : "window")} onHoverSwitch={() => open && setOpen("window")}>
+        <MenuItem onClick={() => run(onTogglePanel)}>{showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"}</MenuItem>
+        <MenuItem onClick={() => run(onOpenToolVisibility)}>Hiện / ẩn công cụ…</MenuItem>
+        <MenuItem onClick={() => run(onOpenShortcuts)}>Cài đặt phím tắt…</MenuItem>
+      </MenuEntry>
     </div>
   );
 }
@@ -348,7 +411,7 @@ export default function DrawPage() {
   return (
     <div className="flex h-screen flex-col bg-bg">
       <TopNav />
-      <CommandBar
+      <MenuBar
         state={state}
         engine={engine}
         showPanel={showPanel}
