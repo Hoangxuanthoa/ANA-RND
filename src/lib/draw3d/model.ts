@@ -452,13 +452,27 @@ export function snapPoints(solids: Solid[]): SnapPoint[] {
   return out;
 }
 
-export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
-  return solids.flatMap((s) => {
+// An edge, tagged with the solid it belongs to — the untagged [Vec3, Vec3]
+// pairs `snapSegments` returns are enough for snapping, but picking a single
+// edge as its own entity (the Select tool's double-click) needs to know
+// whose edge it is.
+export interface EdgeRef {
+  solidId: string;
+  a: Vec3;
+  b: Vec3;
+}
+
+export function edgeRefs(solids: Solid[]): EdgeRef[] {
+  return solids.flatMap((s): EdgeRef[] => {
     if (s.sweepMesh) return [];
     const n = s.pts.length;
     const levels = s.height > 0 ? [0, s.height] : [0];
-    const loops = levels.flatMap((h) => s.pts.map((_, i): [Vec3, Vec3] => [vertex(s, i, h), vertex(s, (i + 1) % n, h)]));
-    const posts = s.height > 0 ? s.pts.flatMap((_, i): [Vec3, Vec3][] => (s.soft.includes(i) ? [] : [[vertex(s, i, 0), vertex(s, i, s.height)]])) : [];
+    const loops = levels.flatMap((h) => s.pts.map((_, i): EdgeRef => ({ solidId: s.id, a: vertex(s, i, h), b: vertex(s, (i + 1) % n, h) })));
+    const posts = s.height > 0 ? s.pts.flatMap((_, i): EdgeRef[] => (s.soft.includes(i) ? [] : [{ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, i, s.height) }])) : [];
     return [...loops, ...posts];
   });
+}
+
+export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
+  return edgeRefs(solids).map((e): [Vec3, Vec3] => [e.a, e.b]);
 }

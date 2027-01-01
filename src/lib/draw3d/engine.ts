@@ -12,6 +12,7 @@ import {
   circlePoints,
   clean,
   dot,
+  edgeRefs,
   faceNormal,
   fromPlane,
   length,
@@ -35,6 +36,7 @@ import {
   toPlane,
   translate,
   unit,
+  type EdgeRef,
   type FaceId,
   type Plane,
   type Solid,
@@ -113,10 +115,16 @@ type Action =
   | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
   | { kind: "tape"; from: Vec3; to: Vec3 };
 
+// A single face or edge picked out on its own (Select tool, double-click) —
+// view-only for now: it highlights, but doesn't change what Move/Rotate/
+// Scale/etc. act on (they still work on whole solids via `selection`). The
+// groundwork for later, real per-face/per-edge editing.
+type EntityPick = { kind: "face"; solidId: string; face: FaceId } | { kind: "edge"; solidId: string; a: Vec3; b: Vec3 };
+
 const STORAGE_KEY = "ana-ve3d-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
-const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4 };
+const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4, entity: 0xff8c1a };
 const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
 
 const fmt = (mm: number) => String(Math.round(mm * 10) / 10);
@@ -124,6 +132,17 @@ const vec = (a: Vec3) => new THREE.Vector3(a[0], a[1], a[2]);
 const arr = (a: THREE.Vector3): Vec3 => [a.x, a.y, a.z];
 const newId = () => Math.random().toString(36).slice(2, 10);
 const parseNumbers = (text: string) => text.split(/[x×;, ]+/i).filter(Boolean).map(Number);
+
+// Shortest distance from point (px,py) to segment (ax,ay)-(bx,by), all in
+// screen pixels — used to find the edge nearest the cursor for a double-click
+// entity-pick (findSnap()/snapPoints() already cover vertex-level picking).
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
 
 function loadSolids(): Solid[] {
   try {
@@ -137,6 +156,9 @@ function loadSolids(): Solid[] {
 export class DrawEngine {
   private solids: Solid[] = [];
   private selection = new Set<string>();
+  private entityPick: EntityPick | null = null;
+  private lastClickAt = 0;
+  private lastClickPos = { x: 0, y: 0 };
   private tool: Tool = "select";
   private action: Action | null = null;
   private past: Solid[][] = [];
@@ -257,6 +279,8 @@ export class DrawEngine {
     this.copyMode = false;
     this.arcMode = false;
     this.redoWith = null;
+    this.entityPick = null;
+    this.drawOverlay();
     this.emit();
   }
 
@@ -503,6 +527,7 @@ export class DrawEngine {
     this.rebuild();
     // Drop highlights and snap marks that belonged to the old shapes.
     this.lastSnap = null;
+    this.entityPick = null;
     this.tipEl.style.display = "none";
     this.drawOverlay();
     this.emit();
@@ -533,7 +558,19 @@ export class DrawEngine {
     const a = this.action;
     switch (this.tool) {
       case "select":
-        return "Bấm để chọn (Shift = chọn thêm), kéo khung để chọn nhiều. Xoay hình: giữ chuột phải.";
+        if (this.entityPick) {
+          const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
+          const what =
+            this.entityPick.kind === "edge"
+              ? "1 cạnh"
+              : this.entityPick.face === "top"
+                ? "mặt trên"
+                : this.entityPick.face === "bottom"
+                  ? "mặt đáy"
+                  : `mặt bên #${(this.entityPick.face as number) + 1}`;
+          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}” (chỉ xem — di chuyển/sửa từng mặt/cạnh sẽ làm ở bước sau). Bấm thường để chọn lại cả khối, bấm đúp chỗ khác để đổi.`;
+        }
+        return "Bấm để chọn (Shift = chọn thêm), kéo khung để chọn nhiều. Bấm đúp để xem riêng 1 mặt/cạnh. Xoay hình: giữ chuột phải.";
       case "eraser":
         return "Bấm vào một khối để xoá ngay (không cần chọn trước).";
       case "rect":
@@ -764,7 +801,15 @@ export class DrawEngine {
     const dragged = Math.hypot(this.pointer.x - this.pointer.downX, this.pointer.y - this.pointer.downY) > 6;
     if (this.tool === "select") {
       this.boxEl.style.display = "none";
-      if (dragged) this.selectInBox(e.shiftKey);
+      if (dragged) {
+        this.selectInBox(e.shiftKey);
+        return;
+      }
+      const now = performance.now();
+      const isDouble = now - this.lastClickAt < 400 && Math.hypot(this.pointer.x - this.lastClickPos.x, this.pointer.y - this.lastClickPos.y) < 6;
+      this.lastClickAt = isDouble ? 0 : now; // a 3rd rapid click isn't itself a new double-click
+      this.lastClickPos = { x: this.pointer.x, y: this.pointer.y };
+      if (isDouble) this.selectEntityAt();
       else this.selectAt(e.shiftKey);
       return;
     }
@@ -785,6 +830,7 @@ export class DrawEngine {
 
   private selectAt(extend: boolean) {
     const hit = this.pickFace();
+    this.entityPick = null;
     if (!extend) this.selection.clear();
     if (hit) {
       if (extend && this.selection.has(hit.solid.id)) this.selection.delete(hit.solid.id);
@@ -792,12 +838,51 @@ export class DrawEngine {
     }
     this.redoWith = null;
     this.rebuild();
+    this.drawOverlay();
     this.emit();
+  }
+
+  // Double-click in the Select tool: picks out ONE face or ONE edge (the
+  // nearer of the two under the cursor) as its own entity — highlighted, and
+  // described in the hint text, but not yet something Move/Rotate/etc. can
+  // act on individually (see the EntityPick comment above).
+  private selectEntityAt() {
+    const edge = this.findEdge();
+    const hit = edge ? null : this.pickFace();
+    if (!edge && !hit) {
+      this.selection.clear();
+      this.entityPick = null;
+    } else {
+      const solidId = edge ? edge.solidId : hit!.solid.id;
+      this.selection = new Set([solidId]);
+      this.entityPick = edge ? { kind: "edge", solidId, a: edge.a, b: edge.b } : { kind: "face", solidId, face: hit!.face };
+    }
+    this.redoWith = null;
+    this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  // Nearest edge to the cursor, across all solids, within SNAP_PX — used
+  // only by selectEntityAt (findSnap()/snapPoints() already do the
+  // equivalent job for vertices, for the drawing/move tools).
+  private findEdge(): EdgeRef | null {
+    const { x, y } = this.pointer;
+    let best: { e: EdgeRef; d: number } | null = null;
+    for (const e of edgeRefs(this.solids)) {
+      const pa = this.screenOf(e.a);
+      const pb = this.screenOf(e.b);
+      if (pa.behind || pb.behind) continue;
+      const d = distToSegment(x, y, pa.x, pa.y, pb.x, pb.y);
+      if (d <= SNAP_PX && (!best || d < best.d)) best = { e, d };
+    }
+    return best?.e ?? null;
   }
 
   private selectInBox(extend: boolean) {
     const { x, y, downX, downY } = this.pointer;
     const [left, right, top, bottom] = [Math.min(x, downX), Math.max(x, downX), Math.min(y, downY), Math.max(y, downY)];
+    this.entityPick = null;
     if (!extend) this.selection.clear();
     for (const s of this.solids) {
       const inside = solidVertices(s).every((p) => {
@@ -807,6 +892,7 @@ export class DrawEngine {
       if (inside) this.selection.add(s.id);
     }
     this.rebuild();
+    this.drawOverlay();
     this.emit();
   }
 
@@ -1539,9 +1625,20 @@ export class DrawEngine {
       if (hit && canPush(hit.solid, hit.face)) this.highlight(hit.solid, hit.face);
     }
     if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
+    if (this.entityPick) {
+      const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
+      if (!solid) this.entityPick = null;
+      else if (this.entityPick.kind === "edge") {
+        this.overlay.add(this.makeLine([this.entityPick.a, this.entityPick.b], COLORS.entity, true));
+        this.dotAt(this.entityPick.a, COLORS.entity);
+        this.dotAt(this.entityPick.b, COLORS.entity);
+      } else {
+        this.highlight(solid, this.entityPick.face, COLORS.entity, 0.6);
+      }
+    }
   }
 
-  private highlight(solid: Solid, face: FaceId) {
+  private highlight(solid: Solid, face: FaceId, color = COLORS.pick, opacity = 0.3) {
     const [mesh, lines] = this.solidObjects(solid, false);
     lines.geometry.dispose();
     (lines.material as THREE.Material).dispose();
@@ -1559,7 +1656,7 @@ export class DrawEngine {
     this.overlay.add(
       new THREE.Mesh(
         geometry,
-        new THREE.MeshBasicMaterial({ color: COLORS.pick, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false }),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }),
       ),
     );
   }
