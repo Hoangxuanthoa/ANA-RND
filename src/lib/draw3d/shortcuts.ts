@@ -18,6 +18,7 @@
 
 export type ActionId =
   | "tool:select"
+  | "tool:eraser"
   | "tool:rect"
   | "tool:circle"
   | "tool:polygon"
@@ -49,6 +50,7 @@ export type ShortcutMap = Record<ActionId, KeyBinding | null>;
 
 export const ACTION_LABELS: Record<ActionId, string> = {
   "tool:select": "Công cụ: Chọn",
+  "tool:eraser": "Công cụ: Tẩy (xoá nhanh)",
   "tool:rect": "Công cụ: Chữ nhật",
   "tool:circle": "Công cụ: Tròn",
   "tool:polygon": "Công cụ: Đa giác",
@@ -76,6 +78,7 @@ export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
     title: "Công cụ",
     actions: [
       "tool:select",
+      "tool:eraser",
       "tool:rect",
       "tool:circle",
       "tool:polygon",
@@ -95,6 +98,7 @@ export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
   "tool:select": { key: " " },
+  "tool:eraser": { key: "e" },
   "tool:rect": { key: "r" },
   "tool:circle": { key: "c" },
   "tool:polygon": { key: "g" },

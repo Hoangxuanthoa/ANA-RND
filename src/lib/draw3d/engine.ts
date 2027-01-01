@@ -42,12 +42,27 @@ import {
 } from "./model";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
-export type Tool = "select" | "rect" | "circle" | "polygon" | "star" | "line" | "push" | "move" | "rotate" | "scale" | "offset" | "tape" | "followme";
+export type Tool =
+  | "select"
+  | "eraser"
+  | "rect"
+  | "circle"
+  | "polygon"
+  | "star"
+  | "line"
+  | "push"
+  | "move"
+  | "rotate"
+  | "scale"
+  | "offset"
+  | "tape"
+  | "followme";
 export type ViewName = "iso" | "top" | "front" | "right";
 type RegularShape = "circle" | "polygon" | "star";
 
 const TOOL_ACTIONS: Partial<Record<ActionId, Tool>> = {
   "tool:select": "select",
+  "tool:eraser": "eraser",
   "tool:rect": "rect",
   "tool:circle": "circle",
   "tool:polygon": "polygon",
@@ -517,6 +532,8 @@ export class DrawEngine {
     switch (this.tool) {
       case "select":
         return "Bấm để chọn (Shift = chọn thêm), kéo khung để chọn nhiều. Xoay hình: giữ chuột phải.";
+      case "eraser":
+        return "Bấm vào một khối để xoá ngay (không cần chọn trước).";
       case "rect":
         return a ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter." : "Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối).";
       case "circle":
@@ -800,6 +817,13 @@ export class DrawEngine {
   private begin() {
     this.typed = "";
     this.redoWith = null;
+    if (this.tool === "eraser") {
+      // One click, one delete — no dragging action to track, like SketchUp's
+      // Eraser (click each entity to remove it).
+      const hit = this.pickFace();
+      if (hit) this.commit(this.solids.filter((s) => s.id !== hit.solid.id));
+      return;
+    }
     if (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line") {
       const start = this.startPoint();
       if (!start) return;
@@ -1217,9 +1241,11 @@ export class DrawEngine {
       } else return this.cancel();
       return this.hover();
     }
-    // Fixed legacy aliases for "delete" (some Mac keyboards' Delete key
-    // sends Backspace) — kept alongside whatever key "delete" is bound to.
-    if (!mod && !this.action && (e.key === "Delete" || key === "e" || e.key === "Backspace")) return this.removeSelected();
+    // Fixed legacy alias for "delete" (some Mac keyboards' Delete key sends
+    // Backspace) — kept alongside whatever key "delete" is bound to. "E" used
+    // to also be a delete alias here, but now it's the (remappable) Eraser
+    // tool shortcut, matching SketchUp.
+    if (!mod && !this.action && (e.key === "Delete" || e.key === "Backspace")) return this.removeSelected();
 
     const actionId = findAction(e, this.shortcuts);
     if (!actionId) return;

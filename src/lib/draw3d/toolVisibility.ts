@@ -6,6 +6,7 @@ export type ToolVisibility = Record<Tool, boolean>;
 
 export const DEFAULT_TOOL_VISIBILITY: ToolVisibility = {
   select: true,
+  eraser: true,
   rect: true,
   circle: true,
   polygon: true,
