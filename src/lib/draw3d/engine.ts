@@ -70,7 +70,6 @@ export interface EngineState {
   polygonSides: number;
   starPoints: number;
   circleSegments: number;
-  gridVisible: boolean;
 }
 
 interface Snap {
@@ -86,7 +85,6 @@ type Action =
   | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null };
 
 const STORAGE_KEY = "ana-ve3d-v1";
-const GRID_VISIBLE_KEY = "ana-ve3d-grid-visible-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
 const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4 };
@@ -104,14 +102,6 @@ function loadSolids(): Solid[] {
     return Array.isArray(data) ? data : [];
   } catch {
     return [];
-  }
-}
-
-function loadGridVisible(): boolean {
-  try {
-    return localStorage.getItem(GRID_VISIBLE_KEY) !== "0";
-  } catch {
-    return true;
   }
 }
 
@@ -140,8 +130,6 @@ export class DrawEngine {
   private controls: OrbitControls;
   private solidLayer = new THREE.Group();
   private overlay = new THREE.Group();
-  private grid!: THREE.GridHelper;
-  private gridVisible = loadGridVisible();
   private raycaster = new THREE.Raycaster();
   private pointer = { x: 0, y: 0, downX: 0, downY: 0, down: false, inside: false };
   private lastSnap: Snap | null = null;
@@ -174,11 +162,6 @@ export class DrawEngine {
     sun.position.set(600, -900, 1600);
     this.scene.add(sun);
 
-    this.grid = new THREE.GridHelper(4000, 40, 0xbfc4bb, 0xdde0d9);
-    this.grid.rotation.x = Math.PI / 2;
-    this.grid.position.z = -0.4;
-    this.grid.visible = this.gridVisible;
-    this.scene.add(this.grid);
     // "Infinite" axes, SketchUp style: solid on the positive half, dashed on
     // the negative half — AXIS_LEN is just far enough past any sane zoom.
     const AXIS_LEN = 200000;
@@ -405,17 +388,6 @@ export class DrawEngine {
     this.emit();
   }
 
-  toggleGrid() {
-    this.gridVisible = !this.gridVisible;
-    this.grid.visible = this.gridVisible;
-    try {
-      localStorage.setItem(GRID_VISIBLE_KEY, this.gridVisible ? "1" : "0");
-    } catch {
-      // Storage full or blocked: the toggle just won't survive reload.
-    }
-    this.emit();
-  }
-
   // Regenerates an existing circle/polygon/star solid with a new segment,
   // side, or point count — keeping its centre and radius.
   setSolidSides(id: string, n: number) {
@@ -489,7 +461,6 @@ export class DrawEngine {
       polygonSides: this.polygonSideCount,
       starPoints: this.starPointCount,
       circleSegments: this.circleSegmentCount,
-      gridVisible: this.gridVisible,
     });
   }
 

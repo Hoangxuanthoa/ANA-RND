@@ -302,7 +302,6 @@ export default function DrawPage() {
         <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
         <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
         <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
-        <ToolButton title="Bật / tắt ô lưới" active={state?.gridVisible} onClick={() => engine?.toggleGrid()}>Lưới</ToolButton>
         <span className="ml-auto" />
         <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
         <ToolButton title="Cài đặt phím tắt" onClick={() => setShowShortcuts(true)}>⚙ Phím tắt</ToolButton>
