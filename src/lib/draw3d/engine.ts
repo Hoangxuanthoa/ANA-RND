@@ -19,6 +19,7 @@ import {
   polygonPoints,
   pushFace,
   resizeOutline,
+  mirrorAcrossAxis,
   rotate90,
   rotateSolidsByAngle,
   selfIntersects,
@@ -242,6 +243,20 @@ export class DrawEngine {
     this.controls.update();
   }
 
+  // Keeps the CURRENT viewing direction (unlike setView, which also resets
+  // orientation to one of the 4 named views) and just refits distance/target
+  // to the drawing's bounds — SketchUp's "Zoom Extents".
+  zoomExtents() {
+    const box = boundsOf(this.solids);
+    const centre = box ? vec(mul(add(box.min, box.max), 0.5)) : new THREE.Vector3(0, 0, 150);
+    const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 : 600, 150);
+    const distance = (radius / Math.sin((this.camera.fov * Math.PI) / 360)) * Math.max(1, 1 / this.camera.aspect) * 1.1;
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(centre);
+    this.camera.position.copy(centre).add(dir.multiplyScalar(distance));
+    this.controls.update();
+  }
+
   undo() {
     const previous = this.past.pop();
     if (!previous) return;
@@ -290,6 +305,28 @@ export class DrawEngine {
     if (!chosen.length) return;
     const turned = new Map(rotate90(chosen, axis).map((s) => [s.id, s]));
     this.commit(this.solids.map((s) => turned.get(s.id) ?? s));
+  }
+
+  // Flip: reflects the selection in place, around its own bounding-box centre.
+  flipSelected(axis: 0 | 1 | 2) {
+    const chosen = this.chosen();
+    const box = boundsOf(chosen);
+    if (!chosen.length || !box) return;
+    const centre = mul(add(box.min, box.max), 0.5);
+    const flipped = new Map(mirrorAcrossAxis(chosen, centre, axis).map((s) => [s.id, s]));
+    this.commit(this.solids.map((s) => flipped.get(s.id) ?? s));
+  }
+
+  // Mirror: a reflected COPY next to the original, around the selection's
+  // own centre — the classic "draw half, mirror the rest" workflow.
+  mirrorSelected(axis: 0 | 1 | 2) {
+    const chosen = this.chosen();
+    const box = boundsOf(chosen);
+    if (!chosen.length || !box) return;
+    const centre = mul(add(box.min, box.max), 0.5);
+    const copies = mirrorAcrossAxis(chosen, centre, axis).map((s) => ({ ...s, id: newId(), name: `Khối ${this.counter++}` }));
+    this.selection = new Set(copies.map((c) => c.id));
+    this.commit([...this.solids, ...copies]);
   }
 
   // Linear array: `count` objects total (the original plus count-1 copies),

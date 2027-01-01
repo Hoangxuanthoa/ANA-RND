@@ -124,6 +124,33 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   );
 }
 
+// Flip (reflects in place) or Mirror (reflects a copy) the current
+// selection across a plane through its own centre, perpendicular to a
+// world axis.
+function MirrorSection({ engine }: { engine: DrawEngine }) {
+  const [mode, setMode] = useState<"flip" | "mirror">("flip");
+  const [axis, setAxis] = useState<0 | 1 | 2>(0);
+
+  return (
+    <Section title="Lật / Đối xứng">
+      <div className="grid grid-cols-2 gap-1.5">
+        <ToolButton active={mode === "flip"} onClick={() => setMode("flip")}>Lật (tại chỗ)</ToolButton>
+        <ToolButton active={mode === "mirror"} onClick={() => setMode("mirror")}>Đối xứng (tạo bản sao)</ToolButton>
+      </div>
+      <div className="grid grid-cols-3 gap-1.5">
+        {AXES.map((name, i) => (
+          <ToolButton key={name} active={axis === i} onClick={() => setAxis(i as 0 | 1 | 2)}>
+            Trục {name}
+          </ToolButton>
+        ))}
+      </div>
+      <ToolButton onClick={() => (mode === "flip" ? engine.flipSelected(axis) : engine.mirrorSelected(axis))}>
+        {mode === "flip" ? "Lật" : "Tạo bản đối xứng"}
+      </ToolButton>
+    </Section>
+  );
+}
+
 // Linear or radial array of the current selection — a small local form, not
 // engine state, since nothing is applied until "Tạo mảng" is pressed.
 function ArraySection({ engine }: { engine: DrawEngine }) {
@@ -229,6 +256,7 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
           <ToolButton onClick={() => engine.removeSelected()}>Xoá</ToolButton>
         </div>
       </Section>
+      <MirrorSection engine={engine} />
       <ArraySection engine={engine} />
     </>
   );
@@ -340,6 +368,7 @@ function MenuBar({
         <MenuItem onClick={() => run(() => engine?.setView("top"))}>Trên</MenuItem>
         <MenuItem onClick={() => run(() => engine?.setView("front"))}>Trước</MenuItem>
         <MenuItem onClick={() => run(() => engine?.setView("right"))}>Phải</MenuItem>
+        <MenuItem onClick={() => run(() => engine?.zoomExtents())}>Xem hết bản vẽ (Zoom Extents)</MenuItem>
       </MenuEntry>
       <MenuEntry label="Cửa sổ" open={open === "window"} onOpen={() => setOpen(open === "window" ? null : "window")} onHoverSwitch={() => open && setOpen("window")}>
         <MenuItem onClick={() => run(onTogglePanel)}>{showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"}</MenuItem>

@@ -264,6 +264,25 @@ export function rotateSolidsByAngle(solids: Solid[], centre: Vec3, axis: Vec3, a
   }));
 }
 
+// Reflects solids across the plane through `centre` perpendicular to a world
+// axis — used for both Flip (in place) and Mirror (on a duplicate first).
+// Rendering uses DoubleSide materials and recomputes normals fresh from the
+// (now-mirrored) triangle positions, so a mirrored shape doesn't need any
+// special winding fix-up — it just shades correctly as a true reflection.
+export function mirrorAcrossAxis(solids: Solid[], centre: Vec3, axis: 0 | 1 | 2): Solid[] {
+  const reflectPoint = (p: Vec3): Vec3 => {
+    const q: Vec3 = [...p];
+    q[axis] = 2 * centre[axis] - q[axis];
+    return cleanVec(q);
+  };
+  const reflectDir = (d: Vec3): Vec3 => {
+    const q: Vec3 = [...d];
+    q[axis] = -q[axis];
+    return q;
+  };
+  return solids.map((s) => ({ ...s, origin: reflectPoint(s.origin), u: reflectDir(s.u), v: reflectDir(s.v), n: reflectDir(s.n) }));
+}
+
 export interface SnapPoint {
   p: Vec3;
   label: string;
