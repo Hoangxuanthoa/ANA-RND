@@ -7,14 +7,16 @@ import { TopNav } from "@/components/TopNav";
 import { useRole } from "@/components/RoleProvider";
 import { DrawEngine, type EngineState, type Tool } from "@/lib/draw3d/engine";
 import { boundsOf, outlineSize, type Solid, type Vec3 } from "@/lib/draw3d/model";
+import { describeBinding, type ActionId } from "@/lib/draw3d/shortcuts";
+import { ShortcutSettings } from "@/components/draw3d/ShortcutSettings";
 
-const TOOLS: { key: Tool; label: string; shortcut: string }[] = [
-  { key: "select", label: "Chọn", shortcut: "Space" },
-  { key: "rect", label: "Chữ nhật", shortcut: "R" },
-  { key: "circle", label: "Tròn", shortcut: "C" },
-  { key: "line", label: "Đường viền", shortcut: "L" },
-  { key: "push", label: "Đẩy / kéo", shortcut: "P" },
-  { key: "move", label: "Di chuyển", shortcut: "M" },
+const TOOLS: { key: Tool; label: string; action: ActionId }[] = [
+  { key: "select", label: "Chọn", action: "tool:select" },
+  { key: "rect", label: "Chữ nhật", action: "tool:rect" },
+  { key: "circle", label: "Tròn", action: "tool:circle" },
+  { key: "line", label: "Đường viền", action: "tool:line" },
+  { key: "push", label: "Đẩy / kéo", action: "tool:push" },
+  { key: "move", label: "Di chuyển", action: "tool:move" },
 ];
 
 const buttonClass = "h-9 rounded-lg border px-3 text-[12.5px] font-semibold whitespace-nowrap disabled:opacity-40";
@@ -175,6 +177,7 @@ export default function DrawPage() {
   const host = useRef<HTMLDivElement>(null);
   const [engine, setEngine] = useState<DrawEngine | null>(null);
   const [state, setState] = useState<EngineState | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const allowed = role === "ADMIN" || role === "RND";
 
   useEffect(() => {
@@ -198,13 +201,13 @@ export default function DrawPage() {
       <TopNav />
       <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-surface px-3 py-2">
         {TOOLS.map((t) => (
-          <ToolButton key={t.key} title={`Phím ${t.shortcut}`} active={state?.tool === t.key} onClick={() => engine?.setTool(t.key)}>
-            {t.label} <span className="text-[10.5px] font-medium text-text-faint">{t.shortcut}</span>
+          <ToolButton key={t.key} title={`Phím ${describeBinding(state?.shortcuts[t.action] ?? null)}`} active={state?.tool === t.key} onClick={() => engine?.setTool(t.key)}>
+            {t.label} <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts[t.action] ?? null)}</span>
           </ToolButton>
         ))}
         {state?.tool === "line" && (
           <ToolButton active={state.arc} onClick={() => engine?.toggleArc()}>
-            Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">A</span>
+            Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts.toggleArc ?? null)}</span>
           </ToolButton>
         )}
         {state?.tool === "move" && (
@@ -213,16 +216,20 @@ export default function DrawPage() {
           </ToolButton>
         )}
         <span className="mx-1 h-6 w-px bg-line" />
-        <ToolButton title="Ctrl+Z" disabled={!state?.canUndo} onClick={() => engine?.undo()}>↶ Hoàn tác</ToolButton>
-        <ToolButton title="Ctrl+Y" disabled={!state?.canRedo} onClick={() => engine?.redo()}>↷ Làm lại</ToolButton>
+        <ToolButton title={describeBinding(state?.shortcuts.undo ?? null)} disabled={!state?.canUndo} onClick={() => engine?.undo()}>↶ Hoàn tác</ToolButton>
+        <ToolButton title={describeBinding(state?.shortcuts.redo ?? null)} disabled={!state?.canRedo} onClick={() => engine?.redo()}>↷ Làm lại</ToolButton>
         <span className="mx-1 h-6 w-px bg-line" />
-        <ToolButton onClick={() => engine?.setView("iso")}>Iso</ToolButton>
+        <ToolButton title={describeBinding(state?.shortcuts.viewIso ?? null)} onClick={() => engine?.setView("iso")}>Iso</ToolButton>
         <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
         <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
         <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
         <span className="ml-auto" />
         <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
+        <ToolButton title="Cài đặt phím tắt" onClick={() => setShowShortcuts(true)}>⚙ Phím tắt</ToolButton>
       </div>
+      {showShortcuts && state && engine && (
+        <ShortcutSettings shortcuts={state.shortcuts} onApply={(map) => engine.setShortcuts(map)} onClose={() => setShowShortcuts(false)} />
+      )}
 
       <div className="flex min-h-0 flex-1">
         <div ref={host} className="relative min-w-0 flex-1 cursor-crosshair overflow-hidden" />

@@ -34,9 +34,19 @@ import {
   type Vec2,
   type Vec3,
 } from "./model";
+import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
 export type Tool = "select" | "rect" | "circle" | "line" | "push" | "move";
 export type ViewName = "iso" | "top" | "front" | "right";
+
+const TOOL_ACTIONS: Partial<Record<ActionId, Tool>> = {
+  "tool:select": "select",
+  "tool:rect": "rect",
+  "tool:circle": "circle",
+  "tool:line": "line",
+  "tool:push": "push",
+  "tool:move": "move",
+};
 
 export interface EngineState {
   solids: Solid[];
@@ -50,6 +60,7 @@ export interface EngineState {
   copy: boolean;
   canUndo: boolean;
   canRedo: boolean;
+  shortcuts: ShortcutMap;
 }
 
 interface Snap {
@@ -99,6 +110,7 @@ export class DrawEngine {
   private copyMode = false;
   private ctrlAlone = false;
   private counter = 1;
+  private shortcuts: ShortcutMap = loadShortcuts();
 
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -302,6 +314,14 @@ export class DrawEngine {
     this.commit(this.solids.map((s) => (this.selection.has(s.id) ? translate(s, by) : s)));
   }
 
+  // Lets the settings panel push a freshly-edited map in without recreating
+  // the engine (and therefore the whole three.js scene).
+  setShortcuts(map: ShortcutMap) {
+    this.shortcuts = map;
+    saveShortcuts(map);
+    this.emit();
+  }
+
   // ---------- state ----------
 
   private chosen = () => this.solids.filter((s) => this.selection.has(s.id));
@@ -349,6 +369,7 @@ export class DrawEngine {
       copy: this.copyMode,
       canUndo: this.past.length > 0,
       canRedo: this.future.length > 0,
+      shortcuts: this.shortcuts,
     });
   }
 
@@ -874,20 +895,13 @@ export class DrawEngine {
     const mod = e.ctrlKey || e.metaKey;
     if (e.key !== "Control") this.ctrlAlone = false;
 
-    if (mod && key === "z") {
-      e.preventDefault();
-      return e.shiftKey ? this.redo() : this.undo();
-    }
-    if (mod && key === "y") {
+    // Fixed (not remappable): Ctrl+Shift+Z is a bonus alias for Redo,
+    // alongside whatever key "redo" is bound to below.
+    if (mod && key === "z" && e.shiftKey) {
       e.preventDefault();
       return this.redo();
     }
-    if (mod && key === "a") {
-      e.preventDefault();
-      return this.selectAll();
-    }
     this.ctrlAlone = e.key === "Control";
-    if (mod) return;
 
     if (e.key === "Escape") {
       if (this.action) this.cancel();
@@ -900,26 +914,26 @@ export class DrawEngine {
 
     // Typing a size: while drawing, or right after it.
     const typing = this.action || this.redoWith;
-    if (typing && (/^[0-9.,;\-]$/.test(e.key) || (key === "x" && (this.typed || this.redoWith)))) {
+    if (!mod && typing && (/^[0-9.,;\-]$/.test(e.key) || (key === "x" && (this.typed || this.redoWith)))) {
       e.preventDefault();
       this.typed += e.key;
       return this.emit();
     }
-    if (e.key === "Backspace" && this.typed) {
+    if (!mod && e.key === "Backspace" && this.typed) {
       this.typed = this.typed.slice(0, -1);
       return this.emit();
     }
-    if (e.key === "Enter") {
+    if (!mod && e.key === "Enter") {
       e.preventDefault();
       return this.enter();
     }
-    if (this.action?.kind === "move" && e.key.startsWith("Arrow")) {
+    if (!mod && this.action?.kind === "move" && e.key.startsWith("Arrow")) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
       this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
       return this.hover();
     }
-    if (e.key === "Backspace" && this.action?.kind === "line") {
+    if (!mod && e.key === "Backspace" && this.action?.kind === "line") {
       const a = this.action;
       if (a.arcEnd) a.arcEnd = null;
       else if (a.pts.length > 1) {
@@ -928,14 +942,31 @@ export class DrawEngine {
       } else return this.cancel();
       return this.hover();
     }
-    if (!this.action && (e.key === "Delete" || key === "e" || e.key === "Backspace")) return this.removeSelected();
-    if (e.shiftKey && key === "z") return this.setView("iso");
-    if (key === "a" && this.tool === "line") return this.toggleArc();
-    if (key === "q") return this.rotateSelected(2);
-    const tools: Record<string, Tool> = { " ": "select", r: "rect", c: "circle", l: "line", p: "push", m: "move" };
-    if (tools[key]) {
-      e.preventDefault();
-      this.setTool(tools[key]);
+    // Fixed legacy aliases for "delete" (some Mac keyboards' Delete key
+    // sends Backspace) — kept alongside whatever key "delete" is bound to.
+    if (!mod && !this.action && (e.key === "Delete" || key === "e" || e.key === "Backspace")) return this.removeSelected();
+
+    const actionId = findAction(e, this.shortcuts);
+    if (!actionId) return;
+    e.preventDefault();
+    const tool = TOOL_ACTIONS[actionId];
+    if (tool) return this.setTool(tool);
+    switch (actionId) {
+      case "undo":
+        return this.undo();
+      case "redo":
+        return this.redo();
+      case "selectAll":
+        return this.selectAll();
+      case "delete":
+        if (!this.action) return this.removeSelected();
+        return;
+      case "rotateZ90":
+        return this.rotateSelected(2);
+      case "viewIso":
+        return this.setView("iso");
+      case "toggleArc":
+        if (this.tool === "line") return this.toggleArc();
     }
   };
 
