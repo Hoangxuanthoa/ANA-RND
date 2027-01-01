@@ -80,6 +80,9 @@ function SizeFields({ solid, engine }: { solid: Solid; engine: DrawEngine }) {
   const [width, depth] = outlineSize(solid);
   const set = (w: number, d: number, h: number) => engine.setSize(solid.id, w, d, h);
 
+  if (solid.kind === "sweep") {
+    return <p className="text-[12.5px] text-text-muted">Khối quét theo đường dẫn (Follow Me) — dùng Di chuyển / Xoay / Xoá, không chỉnh kích thước trực tiếp ở đây.</p>;
+  }
   if (solid.circle) {
     return (
       <>

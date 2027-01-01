@@ -5,7 +5,20 @@
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 
-export type SolidKind = "rect" | "circle" | "poly";
+export type SolidKind = "rect" | "circle" | "poly" | "sweep";
+
+// A Follow-Me result: a PROFILE (arbitrary 2D outline) swept around a
+// CLOSED PATH (another solid's own outline, read as a closed loop of world
+// points) — a torus-like tube, not expressible as a single outline+height
+// extrusion, so it's baked once at creation into its own vertex/face list
+// instead of going through the normal pts/height rendering. See
+// buildSweepMesh below for how it's built.
+export interface SweepMesh {
+  vertices: Vec3[]; // world-space, pathCount × profileCount, ring-major order
+  faces: [number, number, number][]; // triangles, indices into `vertices`
+  pathCount: number;
+  profileCount: number;
+}
 
 export interface Solid {
   id: string;
@@ -25,6 +38,10 @@ export interface Solid {
   // `star` absent = regular polygon; present = star.
   regular?: { c: Vec2; r: number; sides: number; star?: { innerRatio: number } };
   height: number; // >= 0; 0 = a flat face not pulled yet
+  // Present only for kind "sweep" — see SweepMesh above. When set, this is
+  // what actually gets rendered/selected/moved; origin/u/v/n/pts/height are
+  // just unused placeholders kept so the type doesn't need a union split.
+  sweepMesh?: SweepMesh;
 }
 
 // "top"/"bottom" = the two caps; a number = the side along outline edge i.
@@ -133,6 +150,7 @@ export function arcPoints(a: Vec2, b: Vec2, via: Vec2, segments = 24): Vec2[] {
 export const vertex = (s: Solid, i: number, h: number): Vec3 => fromPlane(s, s.pts[i], h);
 
 export function solidVertices(s: Solid): Vec3[] {
+  if (s.sweepMesh) return s.sweepMesh.vertices;
   const levels = s.height > 0 ? [0, s.height] : [0];
   return levels.flatMap((h) => s.pts.map((_, i) => vertex(s, i, h)));
 }
@@ -163,7 +181,11 @@ export function outlineSize(s: Solid): Vec2 {
   return [clean(Math.max(...xs) - Math.min(...xs)), clean(Math.max(...ys) - Math.min(...ys))];
 }
 
-export const translate = (s: Solid, by: Vec3): Solid => ({ ...s, origin: cleanVec(add(s.origin, by)) });
+export const translate = (s: Solid, by: Vec3): Solid => ({
+  ...s,
+  origin: cleanVec(add(s.origin, by)),
+  sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => add(p, by)) } : undefined,
+});
 
 // Keeps height >= 0 when a cap was pushed past the other one.
 function normalize(s: Solid): Solid {
@@ -183,6 +205,7 @@ export function faceNormal(s: Solid, face: FaceId): Vec3 {
 
 // Faces of a curve can't be pushed one facet at a time (except a whole circle).
 export function canPush(s: Solid, face: FaceId): boolean {
+  if (s.kind === "sweep") return false; // a Follow Me result isn't a single outline+height face
   if (typeof face !== "number" || s.kind === "circle") return true;
   return !s.soft.includes(face) && !s.soft.includes((face + 1) % s.pts.length);
 }
@@ -234,7 +257,14 @@ export function rotate90(solids: Solid[], axis: 0 | 1 | 2): Solid[] {
     if (axis === 1) return [a[2], a[1], -a[0]];
     return [-a[1], a[0], a[2]];
   };
-  const turned = solids.map((s) => ({ ...s, origin: cleanVec(add(centre, turn(sub(s.origin, centre)))), u: turn(s.u), v: turn(s.v), n: turn(s.n) }));
+  const turned = solids.map((s) => ({
+    ...s,
+    origin: cleanVec(add(centre, turn(sub(s.origin, centre)))),
+    u: turn(s.u),
+    v: turn(s.v),
+    n: turn(s.n),
+    sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => add(centre, turn(sub(p, centre)))) } : undefined,
+  }));
   const after = boundsOf(turned)!;
   return turned.map((s) => translate(s, [0, 0, box.min[2] - after.min[2]]));
 }
@@ -261,6 +291,9 @@ export function rotateSolidsByAngle(solids: Solid[], centre: Vec3, axis: Vec3, a
     u: unit(rotateAroundAxis(s.u, zero, axis, angleDeg)),
     v: unit(rotateAroundAxis(s.v, zero, axis, angleDeg)),
     n: unit(rotateAroundAxis(s.n, zero, axis, angleDeg)),
+    sweepMesh: s.sweepMesh
+      ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => rotateAroundAxis(p, centre, axis, angleDeg)) }
+      : undefined,
   }));
 }
 
@@ -280,7 +313,14 @@ export function mirrorAcrossAxis(solids: Solid[], centre: Vec3, axis: 0 | 1 | 2)
     q[axis] = -q[axis];
     return q;
   };
-  return solids.map((s) => ({ ...s, origin: reflectPoint(s.origin), u: reflectDir(s.u), v: reflectDir(s.v), n: reflectDir(s.n) }));
+  return solids.map((s) => ({
+    ...s,
+    origin: reflectPoint(s.origin),
+    u: reflectDir(s.u),
+    v: reflectDir(s.v),
+    n: reflectDir(s.n),
+    sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map(reflectPoint) } : undefined,
+  }));
 }
 
 // Uniform scale around `centre` — grows/shrinks the outline's own stored
@@ -340,6 +380,41 @@ export function offsetOutline(s: Solid, distance: number): Vec2[] | null {
   return Math.abs(signedArea(out)) > 1 && !selfIntersects(out) ? out : null;
 }
 
+// Follow Me: sweeps `profile` (an arbitrary 2D outline, in ITS OWN local
+// coords) around a CLOSED path of world points, keeping `pathNormal` as a
+// constant "up" at every step — this only works cleanly because the path is
+// itself a flat outline (drawn on one plane), so there's no ambiguity about
+// how the profile should be oriented as the path turns (no general parallel-
+// transport frame needed, unlike an arbitrary 3D curve).
+export function buildSweepMesh(pathWorld: Vec3[], pathNormal: Vec3, profile: Vec2[]): SweepMesh {
+  const n = pathWorld.length;
+  const m = profile.length;
+  const up = unit(pathNormal);
+  const vertices: Vec3[] = [];
+  for (let i = 0; i < n; i++) {
+    const prev = pathWorld[(i - 1 + n) % n];
+    const next = pathWorld[(i + 1) % n];
+    const tangent = unit(sub(next, prev));
+    const right = unit(cross(tangent, up));
+    for (const [px, py] of profile) {
+      vertices.push(add(pathWorld[i], add(mul(right, px), mul(up, py))));
+    }
+  }
+  const faces: [number, number, number][] = [];
+  for (let i = 0; i < n; i++) {
+    const i2 = (i + 1) % n;
+    for (let k = 0; k < m; k++) {
+      const k2 = (k + 1) % m;
+      const a = i * m + k;
+      const b = i * m + k2;
+      const c = i2 * m + k2;
+      const d = i2 * m + k;
+      faces.push([a, b, c], [a, c, d]);
+    }
+  }
+  return { vertices, faces, pathCount: n, profileCount: m };
+}
+
 export interface SnapPoint {
   p: Vec3;
   label: string;
@@ -349,6 +424,7 @@ export interface SnapPoint {
 export function snapPoints(solids: Solid[]): SnapPoint[] {
   const out: SnapPoint[] = [{ p: [0, 0, 0], label: "Gốc", rank: 0 }];
   for (const s of solids) {
+    if (s.sweepMesh) continue; // a Follow Me tube has no flat-outline snap points
     const levels = s.height > 0 ? [0, s.height] : [0];
     for (const h of levels) {
       s.pts.forEach((pt, i) => {
@@ -378,6 +454,7 @@ export function snapPoints(solids: Solid[]): SnapPoint[] {
 
 export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
   return solids.flatMap((s) => {
+    if (s.sweepMesh) return [];
     const n = s.pts.length;
     const levels = s.height > 0 ? [0, s.height] : [0];
     const loops = levels.flatMap((h) => s.pts.map((_, i): [Vec3, Vec3] => [vertex(s, i, h), vertex(s, (i + 1) % n, h)]));

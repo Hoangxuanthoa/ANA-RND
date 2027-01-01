@@ -7,6 +7,7 @@ import {
   add,
   arcPoints,
   boundsOf,
+  buildSweepMesh,
   canPush,
   circlePoints,
   clean,
@@ -37,6 +38,7 @@ import {
   type FaceId,
   type Plane,
   type Solid,
+  type SweepMesh,
   type Vec2,
   type Vec3,
 } from "./model";
@@ -563,7 +565,9 @@ export class DrawEngine {
       case "offset":
         return a ? "Kéo ra/vào rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một khối để tạo biên cách đều (âm = thu vào trong).";
       case "followme":
-        return "Đang phát triển — chưa dùng được.";
+        return this.selection.size === 1
+          ? "Đã chọn đường dẫn. Bấm vào biên dạng (mặt phẳng khác) để quét dọc theo đường dẫn."
+          : "Trước tiên: dùng công cụ Chọn để chọn đường dẫn (1 hình phẳng khép kín), rồi quay lại đây.";
       default:
         return a ? "Bấm điểm thứ hai để xem khoảng cách." : "Bấm điểm thứ nhất.";
     }
@@ -894,6 +898,34 @@ export class DrawEngine {
       const from = snap?.p ?? hit?.point;
       if (!from) return;
       this.action = { kind: "tape", from, to: from };
+    } else if (this.tool === "followme") {
+      // One click, one sweep — no drag to track (like Eraser above). The
+      // PATH must already be selected (via Select, before switching tools);
+      // this click picks the PROFILE to sweep around it.
+      if (this.selection.size !== 1) return;
+      const path = this.chosen()[0];
+      const hit = this.pickFace();
+      if (!hit || hit.solid.id === path.id) return;
+      const profile = hit.solid;
+      if (path.pts.length < 3 || profile.pts.length < 3) return;
+      const pathWorld = path.pts.map((p) => fromPlane(path, p, 0));
+      const sweepMesh = buildSweepMesh(pathWorld, path.n, profile.pts);
+      const solid: Solid = {
+        id: newId(),
+        name: `Khối ${this.counter++}`,
+        kind: "sweep",
+        origin: pathWorld[0],
+        u: path.u,
+        v: path.v,
+        n: path.n,
+        pts: [[0, 0]],
+        soft: [],
+        height: 0,
+        sweepMesh,
+      };
+      this.selection = new Set([solid.id]);
+      this.commit([...this.solids, solid]);
+      return;
     }
     this.hover();
     this.emit();
@@ -1330,6 +1362,7 @@ export class DrawEngine {
   }
 
   private solidObjects(s: Solid, selected: boolean): [THREE.Mesh, THREE.LineSegments] {
+    if (s.sweepMesh) return this.sweptSolidObjects(s, s.sweepMesh, selected);
     const n = s.pts.length;
     const positions: number[] = [];
     const faces: FaceId[] = [];
@@ -1376,6 +1409,34 @@ export class DrawEngine {
       if (s.height > 0) {
         edges.push(fromPlane(s, s.pts[i], s.height), fromPlane(s, s.pts[j], s.height));
         if (!s.soft.includes(i)) edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[i], s.height));
+      }
+    }
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge }),
+    );
+    return [mesh, lines];
+  }
+
+  // A Follow Me result: the mesh was already baked at creation time (see
+  // buildSweepMesh), so this just uploads it — no outline/height math here.
+  // Edge lines are just the per-path-step profile rings (not the full quad
+  // grid), enough to read the tube's shape without drowning it in lines.
+  private sweptSolidObjects(s: Solid, sweep: SweepMesh, selected: boolean): [THREE.Mesh, THREE.LineSegments] {
+    const positions: number[] = [];
+    const faces: FaceId[] = sweep.faces.map(() => 0);
+    for (const [a, b, c] of sweep.faces) positions.push(...sweep.vertices[a], ...sweep.vertices[b], ...sweep.vertices[c]);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ color: selected ? COLORS.selected : COLORS.face, side: THREE.DoubleSide }));
+    mesh.userData = { id: s.id, faces };
+
+    const edges: Vec3[] = [];
+    const m = sweep.profileCount;
+    for (let i = 0; i < sweep.pathCount; i++) {
+      for (let k = 0; k < m; k++) {
+        edges.push(sweep.vertices[i * m + k], sweep.vertices[i * m + ((k + 1) % m)]);
       }
     }
     const lines = new THREE.LineSegments(

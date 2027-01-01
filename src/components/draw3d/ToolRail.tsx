@@ -64,7 +64,14 @@ export const TOOL_ITEMS: { key: Tool; label: string; action: ActionId; hint: str
     Icon: Copy,
     group: "modify",
   },
-  { key: "followme", label: "Follow Me", action: "tool:followme", hint: "Đang phát triển — chưa dùng được.", Icon: Spline, group: "modify" },
+  {
+    key: "followme",
+    label: "Follow Me",
+    action: "tool:followme",
+    hint: "Chọn đường dẫn (1 hình phẳng khép kín) bằng Chọn trước, rồi bấm công cụ này và bấm vào biên dạng cần quét.",
+    Icon: Spline,
+    group: "modify",
+  },
   { key: "tape", label: "Thước đo", action: "tool:tape", hint: "Đo khoảng cách giữa 2 điểm.", Icon: RulerDimensionLine, group: "measure" },
 ];
 

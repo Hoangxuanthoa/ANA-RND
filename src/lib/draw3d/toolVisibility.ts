@@ -18,7 +18,7 @@ export const DEFAULT_TOOL_VISIBILITY: ToolVisibility = {
   scale: true,
   offset: true,
   tape: true,
-  followme: false, // not implemented yet — hidden until it actually does something
+  followme: true,
 };
 
 const STORAGE_KEY = "ana-ve3d-tool-visibility-v1";
