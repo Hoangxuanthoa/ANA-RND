@@ -3,23 +3,16 @@
 // "Vẽ 3D" — trial version of free drawing (draw a flat shape, pull it into a
 // block). The drawing lives in this browser only; nothing goes to the server.
 import { useEffect, useRef, useState } from "react";
+import { PanelRightClose, PanelRightOpen, Redo2, Settings, Undo2 } from "lucide-react";
 import { TopNav } from "@/components/TopNav";
 import { useRole } from "@/components/RoleProvider";
-import { DrawEngine, type EngineState, type Tool } from "@/lib/draw3d/engine";
+import { DrawEngine, type EngineState } from "@/lib/draw3d/engine";
 import { boundsOf, outlineSize, type Solid, type Vec3 } from "@/lib/draw3d/model";
-import { describeBinding, type ActionId } from "@/lib/draw3d/shortcuts";
+import { describeBinding } from "@/lib/draw3d/shortcuts";
 import { ShortcutSettings } from "@/components/draw3d/ShortcutSettings";
-
-const TOOLS: { key: Tool; label: string; action: ActionId }[] = [
-  { key: "select", label: "Chọn", action: "tool:select" },
-  { key: "rect", label: "Chữ nhật", action: "tool:rect" },
-  { key: "circle", label: "Tròn", action: "tool:circle" },
-  { key: "polygon", label: "Đa giác", action: "tool:polygon" },
-  { key: "star", label: "Ngôi sao", action: "tool:star" },
-  { key: "line", label: "Đường viền", action: "tool:line" },
-  { key: "push", label: "Đẩy / kéo", action: "tool:push" },
-  { key: "move", label: "Di chuyển", action: "tool:move" },
-];
+import { ToolRail } from "@/components/draw3d/ToolRail";
+import { ToolVisibilitySettings } from "@/components/draw3d/ToolVisibilitySettings";
+import { loadToolVisibility, saveToolVisibility, type ToolVisibility } from "@/lib/draw3d/toolVisibility";
 
 const buttonClass = "h-9 rounded-lg border px-3 text-[12.5px] font-semibold whitespace-nowrap disabled:opacity-40";
 const idleClass = "border-line bg-surface text-text hover:bg-bg";
@@ -242,12 +235,93 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
   );
 }
 
+// The horizontal command bar under the global nav — "các phần chức năng
+// chính" (Undo/Redo, view presets, new drawing, settings), SketchUp-style.
+// Text buttons, not icons: these are commands/menus, not drawing tools —
+// only the left rail (actual drawing tools) is icon-only per anh Henry's
+// request.
+function CommandBar({
+  state,
+  engine,
+  showPanel,
+  onTogglePanel,
+  onOpenShortcuts,
+  onOpenToolVisibility,
+}: {
+  state: EngineState | null;
+  engine: DrawEngine | null;
+  showPanel: boolean;
+  onTogglePanel: () => void;
+  onOpenShortcuts: () => void;
+  onOpenToolVisibility: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-surface px-3 py-2">
+      <ToolButton title={describeBinding(state?.shortcuts.undo ?? null)} disabled={!state?.canUndo} onClick={() => engine?.undo()}>
+        <Undo2 size={15} className="inline -mt-0.5 mr-1" />
+        Hoàn tác
+      </ToolButton>
+      <ToolButton title={describeBinding(state?.shortcuts.redo ?? null)} disabled={!state?.canRedo} onClick={() => engine?.redo()}>
+        <Redo2 size={15} className="inline -mt-0.5 mr-1" />
+        Làm lại
+      </ToolButton>
+      <span className="mx-1 h-6 w-px bg-line" />
+      <ToolButton title={describeBinding(state?.shortcuts.viewIso ?? null)} onClick={() => engine?.setView("iso")}>Iso</ToolButton>
+      <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
+      <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
+      <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
+      <span className="ml-auto" />
+      <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
+      <ToolButton title="Hiện / ẩn công cụ ở khay trái" onClick={onOpenToolVisibility}>
+        <Settings size={15} className="inline -mt-0.5 mr-1" />
+        Công cụ
+      </ToolButton>
+      <ToolButton title="Cài đặt phím tắt" onClick={onOpenShortcuts}>
+        <Settings size={15} className="inline -mt-0.5 mr-1" />
+        Phím tắt
+      </ToolButton>
+      <ToolButton title={showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"} onClick={onTogglePanel}>
+        {showPanel ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+      </ToolButton>
+    </div>
+  );
+}
+
+// A thin second row for options specific to the active tool (segment/side
+// count, arc toggle, copy toggle) — only rendered when one actually applies,
+// so it doesn't eat vertical space otherwise.
+function ContextBar({ state, engine }: { state: EngineState | null; engine: DrawEngine | null }) {
+  if (!state) return null;
+  const { tool } = state;
+  if (tool !== "circle" && tool !== "polygon" && tool !== "star" && tool !== "line" && tool !== "move") return null;
+  return (
+    <div className="flex items-center gap-1.5 border-b border-line bg-surface px-3 py-1.5">
+      {tool === "circle" && <InlineCount label="Số đoạn" value={state.circleSegments} onCommit={(v) => engine?.setCircleSegments(v)} />}
+      {tool === "polygon" && <InlineCount label="Số cạnh" value={state.polygonSides} onCommit={(v) => engine?.setPolygonSides(v)} />}
+      {tool === "star" && <InlineCount label="Số cánh" value={state.starPoints} onCommit={(v) => engine?.setStarPoints(v)} />}
+      {tool === "line" && (
+        <ToolButton active={state.arc} onClick={() => engine?.toggleArc()}>
+          Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state.shortcuts.toggleArc)}</span>
+        </ToolButton>
+      )}
+      {tool === "move" && (
+        <ToolButton active={state.copy} onClick={() => engine?.toggleCopy()}>
+          Sao chép <span className="text-[10.5px] font-medium text-text-faint">Ctrl</span>
+        </ToolButton>
+      )}
+    </div>
+  );
+}
+
 export default function DrawPage() {
   const { role } = useRole();
   const host = useRef<HTMLDivElement>(null);
   const [engine, setEngine] = useState<DrawEngine | null>(null);
   const [state, setState] = useState<EngineState | null>(null);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showToolVisibility, setShowToolVisibility] = useState(false);
+  const [showPanel, setShowPanel] = useState(true);
+  const [toolVisibility, setToolVisibility] = useState<ToolVisibility>(loadToolVisibility);
   const allowed = role === "ADMIN" || role === "RND";
 
   useEffect(() => {
@@ -256,6 +330,11 @@ export default function DrawPage() {
     setEngine(created);
     return () => created.dispose();
   }, [allowed]);
+
+  const applyToolVisibility = (map: ToolVisibility) => {
+    setToolVisibility(map);
+    saveToolVisibility(map);
+  };
 
   if (!allowed) {
     return (
@@ -269,52 +348,30 @@ export default function DrawPage() {
   return (
     <div className="flex h-screen flex-col bg-bg">
       <TopNav />
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-line bg-surface px-3 py-2">
-        {TOOLS.map((t) => (
-          <ToolButton key={t.key} title={`Phím ${describeBinding(state?.shortcuts[t.action] ?? null)}`} active={state?.tool === t.key} onClick={() => engine?.setTool(t.key)}>
-            {t.label} <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts[t.action] ?? null)}</span>
-          </ToolButton>
-        ))}
-        {state?.tool === "circle" && (
-          <InlineCount label="Số đoạn" value={state.circleSegments} onCommit={(v) => engine?.setCircleSegments(v)} />
-        )}
-        {state?.tool === "polygon" && (
-          <InlineCount label="Số cạnh" value={state.polygonSides} onCommit={(v) => engine?.setPolygonSides(v)} />
-        )}
-        {state?.tool === "star" && (
-          <InlineCount label="Số cánh" value={state.starPoints} onCommit={(v) => engine?.setStarPoints(v)} />
-        )}
-        {state?.tool === "line" && (
-          <ToolButton active={state.arc} onClick={() => engine?.toggleArc()}>
-            Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state?.shortcuts.toggleArc ?? null)}</span>
-          </ToolButton>
-        )}
-        {state?.tool === "move" && (
-          <ToolButton active={state.copy} onClick={() => engine?.toggleCopy()}>
-            Sao chép <span className="text-[10.5px] font-medium text-text-faint">Ctrl</span>
-          </ToolButton>
-        )}
-        <span className="mx-1 h-6 w-px bg-line" />
-        <ToolButton title={describeBinding(state?.shortcuts.undo ?? null)} disabled={!state?.canUndo} onClick={() => engine?.undo()}>↶ Hoàn tác</ToolButton>
-        <ToolButton title={describeBinding(state?.shortcuts.redo ?? null)} disabled={!state?.canRedo} onClick={() => engine?.redo()}>↷ Làm lại</ToolButton>
-        <span className="mx-1 h-6 w-px bg-line" />
-        <ToolButton title={describeBinding(state?.shortcuts.viewIso ?? null)} onClick={() => engine?.setView("iso")}>Iso</ToolButton>
-        <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
-        <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
-        <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
-        <span className="ml-auto" />
-        <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
-        <ToolButton title="Cài đặt phím tắt" onClick={() => setShowShortcuts(true)}>⚙ Phím tắt</ToolButton>
-      </div>
+      <CommandBar
+        state={state}
+        engine={engine}
+        showPanel={showPanel}
+        onTogglePanel={() => setShowPanel((v) => !v)}
+        onOpenShortcuts={() => setShowShortcuts(true)}
+        onOpenToolVisibility={() => setShowToolVisibility(true)}
+      />
+      <ContextBar state={state} engine={engine} />
       {showShortcuts && state && engine && (
         <ShortcutSettings shortcuts={state.shortcuts} onApply={(map) => engine.setShortcuts(map)} onClose={() => setShowShortcuts(false)} />
       )}
+      {showToolVisibility && (
+        <ToolVisibilitySettings visibility={toolVisibility} onApply={applyToolVisibility} onClose={() => setShowToolVisibility(false)} />
+      )}
 
       <div className="flex min-h-0 flex-1">
+        {state && <ToolRail tool={state.tool} shortcuts={state.shortcuts} visibility={toolVisibility} onSelect={(t) => engine?.setTool(t)} />}
         <div ref={host} className="relative min-w-0 flex-1 cursor-crosshair overflow-hidden" />
-        <aside className="w-[270px] flex-shrink-0 overflow-y-auto border-l border-line bg-surface">
-          {state && engine && <SidePanel state={state} engine={engine} />}
-        </aside>
+        {showPanel && (
+          <aside className="w-[270px] flex-shrink-0 overflow-y-auto border-l border-line bg-surface">
+            {state && engine && <SidePanel state={state} engine={engine} />}
+          </aside>
+        )}
       </div>
 
       <div className="flex items-center justify-between gap-3 border-t border-line bg-surface px-3 py-1.5">
