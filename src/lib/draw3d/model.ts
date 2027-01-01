@@ -7,6 +7,17 @@ export type Vec3 = [number, number, number];
 
 export type SolidKind = "rect" | "circle" | "poly" | "sweep";
 
+// A Group/Component (the engine treats both the same for now — real
+// Component instancing, where editing one copy edits every instance, is a
+// separate, bigger feature): a named bundle of solid ids that always
+// selects, moves, rotates, etc. together with one click, instead of each
+// solid needing its own selection.
+export interface SolidGroup {
+  id: string;
+  name: string;
+  memberIds: string[];
+}
+
 // A Follow-Me result: a PROFILE (arbitrary 2D outline) swept around a
 // CLOSED PATH (another solid's own outline, read as a closed loop of world
 // points) — a torus-like tube, not expressible as a single outline+height
@@ -227,6 +238,19 @@ export function pushFace(s: Solid, face: FaceId, d: number): Solid {
   const [mx, my] = [((by - ay) / len) * d, (-(bx - ax) / len) * d];
   const pts = s.pts.map((p, k): Vec2 => (k === i || k === j ? [clean(p[0] + mx), clean(p[1] + my)] : p));
   return signedArea(pts) > 1 && !selfIntersects(pts) ? { ...s, pts } : s;
+}
+
+// Ctrl+Push/Pull: instead of resizing the original, carves out the newly
+// pushed slab as its own separate solid, leaving the original exactly as it
+// was — top/bottom cap pushes only (the usual "add a slab on top/below
+// without touching the base" case). A side-face push reshapes the
+// footprint itself, with no separate "slab" volume to cut out, so it's left
+// to the normal (merge-into-original) behaviour. Pushing inward (d <= 0)
+// has nothing to carve out either, same reason.
+export function pushSlab(s: Solid, face: FaceId, d: number): Solid | null {
+  if ((face !== "top" && face !== "bottom") || d <= 0) return null;
+  const origin = face === "top" ? cleanVec(add(s.origin, mul(s.n, s.height))) : cleanVec(add(s.origin, mul(s.n, -d)));
+  return normalize({ ...s, origin, height: d });
 }
 
 // Sets the outline's size along u and v, keeping its lower-left corner.

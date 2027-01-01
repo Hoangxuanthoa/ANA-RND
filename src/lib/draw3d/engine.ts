@@ -21,6 +21,7 @@ import {
   planeFrom,
   polygonPoints,
   pushFace,
+  pushSlab,
   resizeOutline,
   mirrorAcrossAxis,
   offsetOutline,
@@ -41,6 +42,7 @@ import {
   type FaceId,
   type Plane,
   type Solid,
+  type SolidGroup,
   type SweepMesh,
   type Vec2,
   type Vec3,
@@ -98,6 +100,9 @@ export interface EngineState {
   polygonSides: number;
   starPoints: number;
   circleSegments: number;
+  groupName: string | null;
+  canGroup: boolean;
+  canUngroup: boolean;
 }
 
 interface Snap {
@@ -129,6 +134,7 @@ type EntityPick =
   | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean };
 
 const STORAGE_KEY = "ana-ve3d-v1";
+const GROUPS_KEY = "ana-ve3d-groups-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
 const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4, entity: 0xff8c1a };
@@ -140,15 +146,23 @@ const arr = (a: THREE.Vector3): Vec3 => [a.x, a.y, a.z];
 const newId = () => Math.random().toString(36).slice(2, 10);
 const parseNumbers = (text: string) => text.split(/[x×;, ]+/i).filter(Boolean).map(Number);
 
-// Shortest distance from point (px,py) to segment (ax,ay)-(bx,by), all in
-// screen pixels — used to find the edge nearest the cursor for a double-click
-// entity-pick (findSnap()/snapPoints() already cover vertex-level picking).
-function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+// Where, in [0,1], the closest point to (px,py) falls along segment
+// (ax,ay)-(bx,by) — screen pixels. Shared by distToSegment (the distance
+// itself) and findEdge (which also needs the point to run an occlusion
+// check against, not just the distance).
+function segmentParam(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
   const dx = bx - ax;
   const dy = by - ay;
   const lenSq = dx * dx + dy * dy;
-  const t = lenSq > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  return lenSq > 0 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
+}
+
+// Shortest distance from point (px,py) to segment (ax,ay)-(bx,by), all in
+// screen pixels — used to find the edge nearest the cursor for a click
+// entity-pick (findSnap()/snapPoints() already cover vertex-level picking).
+function distToSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
+  const t = segmentParam(px, py, ax, ay, bx, by);
+  return Math.hypot(px - (ax + t * (bx - ax)), py - (ay + t * (by - ay)));
 }
 
 function loadSolids(): Solid[] {
@@ -160,8 +174,19 @@ function loadSolids(): Solid[] {
   }
 }
 
+function loadGroups(): SolidGroup[] {
+  try {
+    const data = JSON.parse(localStorage.getItem(GROUPS_KEY) ?? "[]");
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
+}
+
 export class DrawEngine {
   private solids: Solid[] = [];
+  private groups: SolidGroup[] = [];
+  private groupCounter = 1;
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
   private lastClickAt = 0;
@@ -177,6 +202,7 @@ export class DrawEngine {
   private arcMode = false;
   private copyMode = false;
   private ctrlAlone = false;
+  private ctrlDown = false;
   private counter = 1;
   private shortcuts: ShortcutMap = loadShortcuts();
   private polygonSideCount = 6;
@@ -253,6 +279,8 @@ export class DrawEngine {
 
     this.solids = loadSolids();
     this.counter = this.solids.length + 1;
+    this.groups = loadGroups();
+    this.groupCounter = this.groups.length + 1;
     this.resize();
     this.setView("iso");
     this.rebuild();
@@ -512,6 +540,47 @@ export class DrawEngine {
 
   private chosen = () => this.solids.filter((s) => this.selection.has(s.id));
 
+  private groupOf(solidId: string): SolidGroup | undefined {
+    return this.groups.find((g) => g.memberIds.includes(solidId));
+  }
+
+  private saveGroups() {
+    try {
+      localStorage.setItem(GROUPS_KEY, JSON.stringify(this.groups));
+    } catch {
+      // Storage full or blocked: the grouping just isn't kept after reload.
+    }
+  }
+
+  // Bundles the current selection into one Group/Component — after this,
+  // clicking any member (even just once) selects every member together.
+  // Real Component instancing (one shared definition, many copies, edit one
+  // = edit all) isn't implemented — this is a plain Group either way, which
+  // covers the actual day-to-day need (select/move/rotate/delete as a unit)
+  // without the bigger shared-geometry machinery.
+  groupSelected() {
+    const ids = [...this.selection];
+    if (!ids.length) return;
+    const involved = this.groups.filter((g) => g.memberIds.some((id) => ids.includes(id)));
+    const merged = new Set(ids);
+    involved.forEach((g) => g.memberIds.forEach((id) => merged.add(id)));
+    const group: SolidGroup = { id: newId(), name: `Nhóm ${this.groupCounter++}`, memberIds: [...merged] };
+    this.groups = [...this.groups.filter((g) => !involved.includes(g)), group];
+    this.saveGroups();
+    this.selection = new Set(merged);
+    this.emit();
+  }
+
+  // Dissolves any group the current selection touches — the solids stay,
+  // just ungrouped (back to ordinary 1/2/3-click entity selection).
+  ungroupSelected() {
+    const ids = [...this.selection];
+    if (!this.groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) return;
+    this.groups = this.groups.filter((g) => !g.memberIds.some((id) => ids.includes(id)));
+    this.saveGroups();
+    this.emit();
+  }
+
   private clone(solids: Solid[], by: Vec3): Solid[] {
     return solids.map((s) => ({ ...translate(s, by), id: newId(), name: s.name }));
   }
@@ -528,6 +597,11 @@ export class DrawEngine {
     this.solids = next;
     const ids = new Set(next.map((s) => s.id));
     this.selection = new Set([...this.selection].filter((id) => ids.has(id)));
+    const groups = this.groups.map((g) => ({ ...g, memberIds: g.memberIds.filter((id) => ids.has(id)) })).filter((g) => g.memberIds.length > 0);
+    if (groups.length !== this.groups.length || groups.some((g, i) => g.memberIds.length !== this.groups[i]?.memberIds.length)) {
+      this.groups = groups;
+      this.saveGroups();
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
@@ -544,9 +618,11 @@ export class DrawEngine {
 
   private emit() {
     const [measureLabel, measure] = this.measureText();
+    const ids = [...this.selection];
+    const fullGroup = this.groups.find((g) => g.memberIds.length === ids.length && g.memberIds.every((id) => this.selection.has(id)));
     this.onChange({
       solids: this.solids,
-      selection: [...this.selection],
+      selection: ids,
       tool: this.tool,
       hint: this.hintText(),
       measureLabel,
@@ -560,6 +636,9 @@ export class DrawEngine {
       polygonSides: this.polygonSideCount,
       starPoints: this.starPointCount,
       circleSegments: this.circleSegmentCount,
+      groupName: fullGroup?.name ?? null,
+      canGroup: ids.length > 0,
+      canUngroup: this.groups.some((g) => g.memberIds.some((id) => this.selection.has(id))),
     });
   }
 
@@ -596,7 +675,9 @@ export class DrawEngine {
         if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
         return `${this.arcMode ? "Đang vẽ CUNG: bấm điểm cuối của cung." : "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter."} A = đổi thẳng/cung. Bấm lại điểm đầu (hoặc Enter) để khép hình.`;
       case "push":
-        return a ? "Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một mặt để kéo dày / đẩy vào.";
+        return a
+          ? `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`
+          : "Bấm vào một mặt để kéo dày / đẩy vào.";
       case "move":
         return a
           ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
@@ -781,6 +862,7 @@ export class DrawEngine {
 
   private handleDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
+    this.ctrlDown = e.ctrlKey || e.metaKey;
     this.track(e);
     (document.activeElement as HTMLElement | null)?.blur();
     this.pointer.down = true;
@@ -802,6 +884,7 @@ export class DrawEngine {
 
   private handleUp = (e: PointerEvent) => {
     if (e.button !== 0 || !this.pointer.down) return;
+    this.ctrlDown = e.ctrlKey || e.metaKey;
     this.track(e);
     this.pointer.down = false;
     const dragged = Math.hypot(this.pointer.x - this.pointer.downX, this.pointer.y - this.pointer.downY) > 6;
@@ -810,6 +893,17 @@ export class DrawEngine {
       if (dragged) {
         this.clickCount = 0;
         this.selectInBox(e.shiftKey);
+        return;
+      }
+      // A grouped/componentized solid is opaque — 1 click always selects
+      // the whole group, same as real SketchUp (no per-face/edge picking
+      // into a group's own contents without entering it, which isn't
+      // implemented). Ungrouped geometry keeps the 1/2/3-click scheme below.
+      const underCursor = this.findEdge()?.solidId ?? this.pickFace()?.solid.id ?? null;
+      const group = underCursor ? this.groupOf(underCursor) : undefined;
+      if (group) {
+        this.clickCount = 0;
+        this.selectGroupAt(group, e.shiftKey);
         return;
       }
       // SketchUp's own scheme for ungrouped geometry: 1 click = just the
@@ -862,6 +956,22 @@ export class DrawEngine {
     this.emit();
   }
 
+  // Any click on a grouped solid: the whole group, together, regardless of
+  // click count (see the comment at the call site in handleUp).
+  private selectGroupAt(group: SolidGroup, extend: boolean) {
+    this.entityPick = null;
+    if (!extend) this.selection.clear();
+    const allIn = group.memberIds.every((id) => this.selection.has(id));
+    for (const id of group.memberIds) {
+      if (extend && allIn) this.selection.delete(id);
+      else this.selection.add(id);
+    }
+    this.redoWith = null;
+    this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
   // 1 or 2 clicks in the Select tool: picks out ONE face or ONE edge (the
   // nearer of the two under the cursor) as its own entity — highlighted, and
   // described in the hint text, but not yet something Move/Rotate/etc. can
@@ -889,7 +999,11 @@ export class DrawEngine {
 
   // Nearest edge to the cursor, across all solids, within SNAP_PX — used
   // only by selectEntityAt (findSnap()/snapPoints() already do the
-  // equivalent job for vertices, for the drawing/move tools).
+  // equivalent job for vertices, for the drawing/move tools). Not in x-ray
+  // mode: an edge on the far side of the model, hidden behind a face, is
+  // screen-near the cursor just as often as a real one — `visible()` (a
+  // camera-to-point raycast) rejects those so a click on a visible face
+  // can't "see through" it to a back edge.
   private findEdge(): EdgeRef | null {
     const { x, y } = this.pointer;
     let best: { e: EdgeRef; d: number } | null = null;
@@ -898,7 +1012,10 @@ export class DrawEngine {
       const pb = this.screenOf(e.b);
       if (pa.behind || pb.behind) continue;
       const d = distToSegment(x, y, pa.x, pa.y, pb.x, pb.y);
-      if (d <= SNAP_PX && (!best || d < best.d)) best = { e, d };
+      if (d > SNAP_PX || (best && d >= best.d)) continue;
+      const t = segmentParam(x, y, pa.x, pa.y, pb.x, pb.y);
+      const point: Vec3 = [e.a[0] + (e.b[0] - e.a[0]) * t, e.a[1] + (e.b[1] - e.a[1]) * t, e.a[2] + (e.b[2] - e.a[2]) * t];
+      if (this.visible(point)) best = { e, d };
     }
     return best?.e ?? null;
   }
@@ -1206,7 +1323,18 @@ export class DrawEngine {
     } else if (a.kind === "push") {
       const d = numbers.length ? numbers[0] * (a.d < 0 ? -1 : 1) : a.d;
       if (Math.abs(d) > 0.05) {
-        this.commit(this.solids.map((s) => (s.id === a.id ? pushFace(s, a.face, d) : s)));
+        // Ctrl held: don't resize the original — carve the pushed slab out
+        // as its own new solid instead (pushSlab only applies to top/bottom
+        // cap pushes; anything else falls back to the usual merge).
+        const original = this.solids.find((s) => s.id === a.id);
+        const slab = this.ctrlDown && original ? pushSlab(original, a.face, d) : null;
+        if (slab) {
+          const newSolid: Solid = { ...slab, id: newId(), name: `Khối ${this.counter++}` };
+          this.selection = new Set([newSolid.id]);
+          this.commit([...this.solids, newSolid]);
+        } else {
+          this.commit(this.solids.map((s) => (s.id === a.id ? pushFace(s, a.face, d) : s)));
+        }
         this.allowRetype((t) => {
           this.action = a;
           this.finish(t);
@@ -1334,6 +1462,7 @@ export class DrawEngine {
     if (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
     const key = e.key.toLowerCase();
     const mod = e.ctrlKey || e.metaKey;
+    this.ctrlDown = mod;
     if (e.key !== "Control") this.ctrlAlone = false;
 
     // Fixed (not remappable): Ctrl+Shift+Z is a bonus alias for Redo,
@@ -1364,7 +1493,10 @@ export class DrawEngine {
       this.typed = this.typed.slice(0, -1);
       return this.emit();
     }
-    if (!mod && e.key === "Enter") {
+    // (Ctrl+Enter is allowed through here too — Ctrl+Push/Pull needs Enter
+    // to still confirm a typed height while Ctrl is held, for the
+    // new-separate-piece mode.)
+    if (e.key === "Enter") {
       e.preventDefault();
       return this.enter();
     }
@@ -1414,6 +1546,7 @@ export class DrawEngine {
   };
 
   private handleKeyUp = (e: KeyboardEvent) => {
+    if (e.key === "Control" || e.key === "Meta") this.ctrlDown = false;
     if (e.key !== "Control" || !this.ctrlAlone || this.tool !== "move") return;
     this.ctrlAlone = false;
     this.toggleCopy();

@@ -224,7 +224,7 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
   const [x, y, z] = box.min;
   return (
     <>
-      <Section title={single ? "Đang chọn" : `Đang chọn ${chosen.length} khối`}>
+      <Section title={state.groupName ? `Nhóm: ${state.groupName}` : single ? "Đang chọn" : `Đang chọn ${chosen.length} khối`}>
         {single && (
           <>
             <input
@@ -239,7 +239,8 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
         )}
         {!single && (
           <p className="text-[12.5px] text-text-muted">
-            Cả cụm: {box.max.map((v, i) => Math.round((v - box.min[i]) * 10) / 10).join(" × ")} mm (X × Y × Z)
+            {state.groupName ? `${chosen.length} khối — ` : "Cả cụm: "}
+            {box.max.map((v, i) => Math.round((v - box.min[i]) * 10) / 10).join(" × ")} mm (X × Y × Z)
           </p>
         )}
       </Section>
@@ -257,6 +258,14 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
         <div className="grid grid-cols-2 gap-1.5">
           <ToolButton onClick={() => engine.duplicateSelected()}>Nhân bản</ToolButton>
           <ToolButton onClick={() => engine.removeSelected()}>Xoá</ToolButton>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <ToolButton title="Gộp phần đang chọn thành 1 nhóm — bấm 1 lần vào bất kỳ phần nào sẽ chọn cả nhóm" disabled={!state.canGroup} onClick={() => engine.groupSelected()}>
+            Tạo nhóm
+          </ToolButton>
+          <ToolButton title="Tách nhóm — các khối trở lại chọn theo mặt/cạnh như trước" disabled={!state.canUngroup} onClick={() => engine.ungroupSelected()}>
+            Tách nhóm
+          </ToolButton>
         </div>
       </Section>
       <MirrorSection engine={engine} />
