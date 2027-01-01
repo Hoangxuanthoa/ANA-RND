@@ -13,6 +13,7 @@ import {
   clean,
   dot,
   edgeRefs,
+  edgesOfFace,
   faceNormal,
   fromPlane,
   length,
@@ -115,11 +116,17 @@ type Action =
   | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
   | { kind: "tape"; from: Vec3; to: Vec3 };
 
-// A single face or edge picked out on its own (Select tool, double-click) —
-// view-only for now: it highlights, but doesn't change what Move/Rotate/
-// Scale/etc. act on (they still work on whole solids via `selection`). The
-// groundwork for later, real per-face/per-edge editing.
-type EntityPick = { kind: "face"; solidId: string; face: FaceId } | { kind: "edge"; solidId: string; a: Vec3; b: Vec3 };
+// A single face or edge picked out on its own — SketchUp's own click scheme
+// for ungrouped geometry: 1 click = just that face/edge, 2 clicks = it plus
+// its immediate border (a face's surrounding edges, or an edge's touching
+// faces), 3 clicks = the whole connected solid (handled separately, via
+// `selection`, since that's also what Move/Rotate/Scale/etc. already act
+// on). View-only for now — picking an entity doesn't yet let you move/edit
+// just that face/edge; it's the groundwork for later, real per-entity
+// editing.
+type EntityPick =
+  | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
+  | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean };
 
 const STORAGE_KEY = "ana-ve3d-v1";
 const SNAP_PX = 11;
@@ -159,6 +166,7 @@ export class DrawEngine {
   private entityPick: EntityPick | null = null;
   private lastClickAt = 0;
   private lastClickPos = { x: 0, y: 0 };
+  private clickCount = 0;
   private tool: Tool = "select";
   private action: Action | null = null;
   private past: Solid[][] = [];
@@ -280,6 +288,7 @@ export class DrawEngine {
     this.arcMode = false;
     this.redoWith = null;
     this.entityPick = null;
+    this.clickCount = 0;
     this.drawOverlay();
     this.emit();
   }
@@ -562,15 +571,12 @@ export class DrawEngine {
           const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
           const what =
             this.entityPick.kind === "edge"
-              ? "1 cạnh"
-              : this.entityPick.face === "top"
-                ? "mặt trên"
-                : this.entityPick.face === "bottom"
-                  ? "mặt đáy"
-                  : `mặt bên #${(this.entityPick.face as number) + 1}`;
-          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}” (chỉ xem — di chuyển/sửa từng mặt/cạnh sẽ làm ở bước sau). Bấm thường để chọn lại cả khối, bấm đúp chỗ khác để đổi.`;
+              ? "1 cạnh" + (this.entityPick.withFaces ? " + mặt liền kề" : "")
+              : (this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`) +
+                (this.entityPick.withBorder ? " + viền ngoài" : "");
+          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}” (chỉ xem — di chuyển/sửa từng mặt/cạnh sẽ làm ở bước sau). Bấm 3 lần liên tiếp để chọn cả khối (như Di chuyển/Xoay vẫn dùng).`;
         }
-        return "Bấm để chọn (Shift = chọn thêm), kéo khung để chọn nhiều. Bấm đúp để xem riêng 1 mặt/cạnh. Xoay hình: giữ chuột phải.";
+        return "1 lần bấm = chọn riêng 1 mặt/cạnh, 2 lần = +viền/mặt liền kề, 3 lần = chọn cả khối (giống SketchUp). Shift = chọn thêm khi bấm 3 lần. Xoay hình: giữ chuột phải.";
       case "eraser":
         return "Bấm vào một khối để xoá ngay (không cần chọn trước).";
       case "rect":
@@ -802,15 +808,25 @@ export class DrawEngine {
     if (this.tool === "select") {
       this.boxEl.style.display = "none";
       if (dragged) {
+        this.clickCount = 0;
         this.selectInBox(e.shiftKey);
         return;
       }
+      // SketchUp's own scheme for ungrouped geometry: 1 click = just the
+      // face/edge under the cursor, 2 = that plus its immediate border, 3 =
+      // the whole connected solid (selectWholeAt, same as Move/Rotate/etc.
+      // have always used).
       const now = performance.now();
-      const isDouble = now - this.lastClickAt < 400 && Math.hypot(this.pointer.x - this.lastClickPos.x, this.pointer.y - this.lastClickPos.y) < 6;
-      this.lastClickAt = isDouble ? 0 : now; // a 3rd rapid click isn't itself a new double-click
+      const closeEnough = Math.hypot(this.pointer.x - this.lastClickPos.x, this.pointer.y - this.lastClickPos.y) < 6;
+      this.clickCount = now - this.lastClickAt < 400 && closeEnough ? this.clickCount + 1 : 1;
+      this.lastClickAt = now;
       this.lastClickPos = { x: this.pointer.x, y: this.pointer.y };
-      if (isDouble) this.selectEntityAt();
-      else this.selectAt(e.shiftKey);
+      if (this.clickCount >= 3) {
+        this.selectWholeAt(e.shiftKey);
+        this.clickCount = 0; // a 4th rapid click starts over, not a 4th "level"
+      } else {
+        this.selectEntityAt(this.clickCount === 2);
+      }
       return;
     }
     // Press–drag–release works too for two-point operations.
@@ -828,7 +844,11 @@ export class DrawEngine {
     });
   }
 
-  private selectAt(extend: boolean) {
+  // 3 clicks in the Select tool: picks the whole connected solid — same
+  // thing Move/Rotate/Scale/Mirror/Array/Xoá have always acted on via
+  // `selection`, just now reached a different way (1/2 clicks pick a single
+  // entity instead, see selectEntityAt).
+  private selectWholeAt(extend: boolean) {
     const hit = this.pickFace();
     this.entityPick = null;
     if (!extend) this.selection.clear();
@@ -842,11 +862,13 @@ export class DrawEngine {
     this.emit();
   }
 
-  // Double-click in the Select tool: picks out ONE face or ONE edge (the
+  // 1 or 2 clicks in the Select tool: picks out ONE face or ONE edge (the
   // nearer of the two under the cursor) as its own entity — highlighted, and
   // described in the hint text, but not yet something Move/Rotate/etc. can
-  // act on individually (see the EntityPick comment above).
-  private selectEntityAt() {
+  // act on individually (see the EntityPick comment above). `withNeighbors`
+  // (2 clicks) also pulls in the face's border edges, or the edge's
+  // touching face(s).
+  private selectEntityAt(withNeighbors: boolean) {
     const edge = this.findEdge();
     const hit = edge ? null : this.pickFace();
     if (!edge && !hit) {
@@ -854,8 +876,10 @@ export class DrawEngine {
       this.entityPick = null;
     } else {
       const solidId = edge ? edge.solidId : hit!.solid.id;
-      this.selection = new Set([solidId]);
-      this.entityPick = edge ? { kind: "edge", solidId, a: edge.a, b: edge.b } : { kind: "face", solidId, face: hit!.face };
+      this.selection = new Set();
+      this.entityPick = edge
+        ? { kind: "edge", solidId, a: edge.a, b: edge.b, faces: edge.faces, withFaces: withNeighbors }
+        : { kind: "face", solidId, face: hit!.face, withBorder: withNeighbors };
     }
     this.redoWith = null;
     this.rebuild();
@@ -1632,8 +1656,10 @@ export class DrawEngine {
         this.overlay.add(this.makeLine([this.entityPick.a, this.entityPick.b], COLORS.entity, true));
         this.dotAt(this.entityPick.a, COLORS.entity);
         this.dotAt(this.entityPick.b, COLORS.entity);
+        if (this.entityPick.withFaces) for (const f of this.entityPick.faces) this.highlight(solid, f, COLORS.entity, 0.5);
       } else {
         this.highlight(solid, this.entityPick.face, COLORS.entity, 0.6);
+        if (this.entityPick.withBorder) for (const e of edgesOfFace(solid, this.entityPick.face)) this.overlay.add(this.makeLine([e.a, e.b], COLORS.entity, true));
       }
     }
   }

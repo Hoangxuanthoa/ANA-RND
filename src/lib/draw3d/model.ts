@@ -452,27 +452,45 @@ export function snapPoints(solids: Solid[]): SnapPoint[] {
   return out;
 }
 
-// An edge, tagged with the solid it belongs to — the untagged [Vec3, Vec3]
-// pairs `snapSegments` returns are enough for snapping, but picking a single
-// edge as its own entity (the Select tool's double-click) needs to know
-// whose edge it is.
+// An edge, tagged with the solid it belongs to and the face(s) it borders —
+// the untagged [Vec3, Vec3] pairs `snapSegments` returns are enough for
+// snapping, but picking a single edge as its own entity (the Select tool),
+// or expanding a face pick to "face + its border", needs to know whose edge
+// it is and which face(s) touch it.
 export interface EdgeRef {
   solidId: string;
   a: Vec3;
   b: Vec3;
+  faces: FaceId[];
 }
 
 export function edgeRefs(solids: Solid[]): EdgeRef[] {
   return solids.flatMap((s): EdgeRef[] => {
     if (s.sweepMesh) return [];
     const n = s.pts.length;
-    const levels = s.height > 0 ? [0, s.height] : [0];
-    const loops = levels.flatMap((h) => s.pts.map((_, i): EdgeRef => ({ solidId: s.id, a: vertex(s, i, h), b: vertex(s, (i + 1) % n, h) })));
-    const posts = s.height > 0 ? s.pts.flatMap((_, i): EdgeRef[] => (s.soft.includes(i) ? [] : [{ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, i, s.height) }])) : [];
+    if (s.height <= 0) {
+      // A flat, un-pulled outline has just the one "top" face, bordered by
+      // its own outline edges.
+      return s.pts.map((_, i): EdgeRef => ({ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["top"] }));
+    }
+    const loops = s.pts.flatMap((_, i): EdgeRef[] => [
+      { solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["bottom", i] },
+      { solidId: s.id, a: vertex(s, i, s.height), b: vertex(s, (i + 1) % n, s.height), faces: ["top", i] },
+    ]);
+    const posts = s.pts.flatMap((_, i): EdgeRef[] =>
+      s.soft.includes(i) ? [] : [{ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, i, s.height), faces: [(i - 1 + n) % n, i] }],
+    );
     return [...loops, ...posts];
   });
 }
 
 export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
   return edgeRefs(solids).map((e): [Vec3, Vec3] => [e.a, e.b]);
+}
+
+// The edges bordering one face — "face + its outer edges" for a double-
+// click pick, reusing the same face tags edgeRefs already computes instead
+// of re-deriving the outline/post-edge topology a second time.
+export function edgesOfFace(s: Solid, face: FaceId): EdgeRef[] {
+  return edgeRefs([s]).filter((e) => e.faces.includes(face));
 }
