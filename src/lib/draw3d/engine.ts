@@ -20,8 +20,10 @@ import {
   pushFace,
   resizeOutline,
   mirrorAcrossAxis,
+  offsetOutline,
   rotate90,
   rotateSolidsByAngle,
+  scaleSolids,
   selfIntersects,
   signedArea,
   snapPoints,
@@ -40,7 +42,7 @@ import {
 } from "./model";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
-export type Tool = "select" | "rect" | "circle" | "polygon" | "star" | "line" | "push" | "move";
+export type Tool = "select" | "rect" | "circle" | "polygon" | "star" | "line" | "push" | "move" | "rotate" | "scale" | "offset" | "tape" | "followme";
 export type ViewName = "iso" | "top" | "front" | "right";
 type RegularShape = "circle" | "polygon" | "star";
 
@@ -53,6 +55,11 @@ const TOOL_ACTIONS: Partial<Record<ActionId, Tool>> = {
   "tool:line": "line",
   "tool:push": "push",
   "tool:move": "move",
+  "tool:rotate": "rotate",
+  "tool:scale": "scale",
+  "tool:offset": "offset",
+  "tool:tape": "tape",
+  "tool:followme": "followme",
 };
 
 export interface EngineState {
@@ -83,7 +90,11 @@ type Action =
   | { kind: "circle"; plane: Plane; centre: Vec3; r: number; shape: RegularShape; sides: number }
   | { kind: "line"; plane: Plane; pts: Vec2[]; soft: number[]; arcEnd: Vec2 | null }
   | { kind: "push"; id: string; face: FaceId; from: Vec3; normal: Vec3; d: number; downY: number }
-  | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null };
+  | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null }
+  | { kind: "rotate"; plane: Plane; centre: Vec3; angle: number; ids: string[] }
+  | { kind: "scale"; centre: Vec3; d0: number; factor: number; ids: string[] }
+  | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
+  | { kind: "tape"; from: Vec3; to: Vec3 };
 
 const STORAGE_KEY = "ana-ve3d-v1";
 const SNAP_PX = 11;
@@ -528,6 +539,16 @@ export class DrawEngine {
         return a
           ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
           : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
+      case "rotate":
+        return a ? "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter." : "Bấm tâm xoay (trên sàn hoặc trên một mặt).";
+      case "scale":
+        return a ? "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter." : "Bấm vào một khối để bắt đầu phóng to/thu nhỏ quanh tâm của nó.";
+      case "offset":
+        return a ? "Kéo ra/vào rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một khối để tạo biên cách đều (âm = thu vào trong).";
+      case "followme":
+        return "Đang phát triển — chưa dùng được.";
+      default:
+        return a ? "Bấm điểm thứ hai để xem khoảng cách." : "Bấm điểm thứ nhất.";
     }
   }
 
@@ -538,6 +559,10 @@ export class DrawEngine {
     if (a.kind === "circle") return ["Bán kính (mm)", fmt(a.r)];
     if (a.kind === "push") return ["Khoảng kéo (mm)", fmt(a.d)];
     if (a.kind === "move") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.base)))];
+    if (a.kind === "rotate") return ["Góc xoay (độ)", fmt(a.angle)];
+    if (a.kind === "scale") return ["Tỉ lệ", `${Math.round(a.factor * 1000) / 10}%`];
+    if (a.kind === "offset") return ["Khoảng offset (mm)", fmt(a.distance)];
+    if (a.kind === "tape") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.from)))];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
     return ["Chiều dài đoạn (mm)", to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
   }
@@ -805,6 +830,46 @@ export class DrawEngine {
       if (!base) return;
       this.action = { kind: "move", base, to: base, ids: [...this.selection], axis: null };
       this.rebuild();
+    } else if (this.tool === "rotate") {
+      const snap = this.findSnap();
+      const hit = this.pickFace();
+      const under = hit?.solid.id ?? null;
+      if (under && !this.selection.has(under)) this.selection = new Set([under]);
+      if (!this.selection.size) return;
+      const centre = snap?.p ?? hit?.point;
+      if (!centre) return;
+      // Rotation axis: the clicked face's normal (clicking a side wall
+      // rotates "standing up"); open ground/no face hit = vertical, like
+      // SketchUp's default on-the-ground rotate.
+      const axis = hit ? faceNormal(hit.solid, hit.face) : ([0, 0, 1] as Vec3);
+      this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, ids: [...this.selection] };
+      this.rebuild();
+    } else if (this.tool === "scale") {
+      const hit = this.pickFace();
+      const under = hit?.solid.id ?? null;
+      if (under && !this.selection.has(under)) this.selection = new Set([under]);
+      if (!this.selection.size) return;
+      const from = this.findSnap()?.p ?? hit?.point;
+      const box = boundsOf(this.chosen());
+      if (!from || !box) return;
+      const centre = mul(add(box.min, box.max), 0.5);
+      const d0 = length(sub(from, centre));
+      if (d0 < 0.5) return;
+      this.action = { kind: "scale", centre, d0, factor: 1, ids: [...this.selection] };
+      this.rebuild();
+    } else if (this.tool === "offset") {
+      const hit = this.pickFace();
+      if (!hit) return;
+      // Always offsets the solid's OWN outline (its base plane), regardless
+      // of which face/height was clicked — Offset is about the footprint.
+      const plane: Plane = { origin: hit.solid.origin, u: hit.solid.u, v: hit.solid.v, n: hit.solid.n };
+      this.action = { kind: "offset", sourceId: hit.solid.id, plane, basePts: hit.solid.pts, distance: 0, downY: this.pointer.y };
+    } else if (this.tool === "tape") {
+      const snap = this.findSnap();
+      const hit = this.pickFace();
+      const from = snap?.p ?? hit?.point;
+      if (!from) return;
+      this.action = { kind: "tape", from, to: from };
     }
     this.hover();
     this.emit();
@@ -881,7 +946,7 @@ export class DrawEngine {
         a.d = Math.round(t ?? (a.downY - this.pointer.y) * perPixel);
       }
       this.lastSnap = snap;
-    } else {
+    } else if (a.kind === "move") {
       const snap = this.findSnap(this.copyMode ? undefined : new Set(a.ids));
       if (a.axis !== null) {
         const dir: Vec3 = [0, 0, 0];
@@ -892,6 +957,24 @@ export class DrawEngine {
         const free = snap?.p ?? this.rayOnPlane(a.base, [0, 0, 1]) ?? this.rayOnPlane(a.base, arr(this.camera.getWorldDirection(new THREE.Vector3())));
         if (free) a.to = snap ? free : add(a.base, sub(free, a.base).map((x) => Math.round(x / GRID) * GRID) as Vec3);
       }
+      this.lastSnap = snap;
+    } else if (a.kind === "rotate") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.angle = clean((Math.atan2(found.q[1], found.q[0]) * 180) / Math.PI);
+      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "scale") {
+      const snap = this.findSnap(new Set(a.ids));
+      const free = snap?.p ?? this.rayOnPlane(a.centre, [0, 0, 1]) ?? this.rayOnPlane(a.centre, arr(this.camera.getWorldDirection(new THREE.Vector3())));
+      if (free) a.factor = clean(Math.max(length(sub(free, a.centre)) / a.d0, 0.02));
+      this.lastSnap = snap;
+    } else if (a.kind === "offset") {
+      const from = fromPlane(a.plane, [0, 0]);
+      const perPixel = vec(from).distanceTo(this.camera.position) / this.host.clientHeight / 1.4;
+      a.distance = Math.round((a.downY - this.pointer.y) * perPixel);
+    } else {
+      const snap = this.findSnap();
+      const free = snap?.p ?? this.rayOnPlane(a.from, [0, 0, 1]) ?? this.rayOnPlane(a.from, arr(this.camera.getWorldDirection(new THREE.Vector3())));
+      if (free) a.to = free;
       this.lastSnap = snap;
     }
     this.drawOverlay();
@@ -963,7 +1046,7 @@ export class DrawEngine {
           this.finish(t);
         });
       }
-    } else {
+    } else if (a.kind === "move") {
       let by = sub(a.to, a.base);
       if (numbers.length) {
         let dir = unit(by);
@@ -975,6 +1058,46 @@ export class DrawEngine {
       }
       if (length(by) > 0.05) this.applyMove(a, by, this.copyMode, 1);
       else this.rebuild();
+    } else if (a.kind === "rotate") {
+      const angle = numbers.length ? numbers[0] : a.angle;
+      if (Math.abs(angle) > 0.05) {
+        const chosen = this.solids.filter((s) => a.ids.includes(s.id));
+        const turned = new Map(rotateSolidsByAngle(chosen, a.centre, a.plane.n, angle).map((s) => [s.id, s]));
+        this.commit(this.solids.map((s) => turned.get(s.id) ?? s));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
+    } else if (a.kind === "scale") {
+      const factor = numbers.length ? numbers[0] : a.factor;
+      if (Math.abs(factor - 1) > 0.01 && factor > 0.02) {
+        const chosen = this.solids.filter((s) => a.ids.includes(s.id));
+        const scaled = new Map(scaleSolids(chosen, a.centre, factor).map((s) => [s.id, s]));
+        this.commit(this.solids.map((s) => scaled.get(s.id) ?? s));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
+    } else if (a.kind === "offset") {
+      const distance = numbers.length ? numbers[0] * (a.distance < 0 ? -1 : 1) : a.distance;
+      if (Math.abs(distance) > 0.5) {
+        const source = this.solids.find((s) => s.id === a.sourceId);
+        if (source) {
+          const pts = offsetOutline(source, distance);
+          if (pts) {
+            this.addSolid("poly", a.plane, pts);
+            this.allowRetype((t) => {
+              this.action = a;
+              this.finish(t);
+            });
+          }
+        }
+      } else this.rebuild();
+    } else {
+      // Tape measure: a read-only distance reading, nothing to commit.
+      this.rebuild();
     }
     this.drawOverlay();
     this.emit();
@@ -1031,10 +1154,10 @@ export class DrawEngine {
   }
 
   private cancel() {
-    const wasMoving = this.action?.kind === "move";
+    const hidOriginals = this.action?.kind === "move" || this.action?.kind === "rotate" || this.action?.kind === "scale";
     this.action = null;
     this.typed = "";
-    if (wasMoving) this.rebuild();
+    if (hidOriginals) this.rebuild();
     this.drawOverlay();
   }
 
@@ -1238,8 +1361,11 @@ export class DrawEngine {
 
   private rebuild() {
     this.clearGroup(this.solidLayer);
-    // While moving (not copying) the originals are shown by the preview instead.
-    const hidden = this.action?.kind === "move" && !this.copyMode ? new Set(this.action.ids) : null;
+    // While moving (not copying), rotating, or scaling, the originals are
+    // shown by the transformed preview instead.
+    const a = this.action;
+    const hidden =
+      (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale" ? new Set(a.ids) : null;
     for (const s of this.solids) {
       if (hidden?.has(s.id)) continue;
       this.solidLayer.add(...this.solidObjects(s, this.selection.has(s.id)));
@@ -1299,8 +1425,29 @@ export class DrawEngine {
       this.overlay.add(this.makeLine([a.base, a.to], color, true));
       if (a.axis !== null) this.tipEl.textContent = AXIS_NAMES[a.axis];
     }
+    if (a?.kind === "rotate") {
+      this.rebuild();
+      const chosen = this.solids.filter((s) => a.ids.includes(s.id));
+      for (const s of rotateSolidsByAngle(chosen, a.centre, a.plane.n, a.angle)) this.overlay.add(...this.solidObjects(s, true));
+      this.overlay.add(this.makeLine([a.centre, fromPlane(a.plane, [80, 0])], COLORS.preview, true));
+    }
+    if (a?.kind === "scale") {
+      this.rebuild();
+      const chosen = this.solids.filter((s) => a.ids.includes(s.id));
+      for (const s of scaleSolids(chosen, a.centre, a.factor)) this.overlay.add(...this.solidObjects(s, true));
+    }
+    if (a?.kind === "offset") {
+      const source = this.solids.find((s) => s.id === a.sourceId);
+      const pts = source && offsetOutline(source, a.distance);
+      if (pts) loop(a.plane, pts, COLORS.pick);
+    }
+    if (a?.kind === "tape") {
+      this.overlay.add(this.makeLine([a.from, a.to], COLORS.pick, true));
+      this.dotAt(a.from, COLORS.pick);
+      this.dotAt(a.to, COLORS.pick);
+    }
     // Which face "Đẩy/kéo" (or a new shape) would land on.
-    if (!a && this.tool !== "select" && this.tool !== "move" && this.pointer.inside) {
+    if (!a && this.tool !== "select" && this.tool !== "move" && this.tool !== "rotate" && this.tool !== "scale" && this.tool !== "tape" && this.pointer.inside) {
       const hit = this.pickFace();
       if (hit && canPush(hit.solid, hit.face)) this.highlight(hit.solid, hit.face);
     }

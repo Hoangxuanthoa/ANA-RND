@@ -25,6 +25,11 @@ export type ActionId =
   | "tool:line"
   | "tool:push"
   | "tool:move"
+  | "tool:rotate"
+  | "tool:scale"
+  | "tool:offset"
+  | "tool:tape"
+  | "tool:followme"
   | "undo"
   | "redo"
   | "selectAll"
@@ -51,6 +56,11 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   "tool:line": "Công cụ: Đường viền",
   "tool:push": "Công cụ: Đẩy / kéo",
   "tool:move": "Công cụ: Di chuyển",
+  "tool:rotate": "Công cụ: Xoay (tự do)",
+  "tool:scale": "Công cụ: Phóng to / thu nhỏ",
+  "tool:offset": "Công cụ: Offset (tạo biên cách đều)",
+  "tool:tape": "Công cụ: Thước đo",
+  "tool:followme": "Công cụ: Follow Me",
   undo: "Hoàn tác",
   redo: "Làm lại",
   selectAll: "Chọn tất cả",
@@ -62,7 +72,24 @@ export const ACTION_LABELS: Record<ActionId, string> = {
 
 // Order shown in the settings panel.
 export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
-  { title: "Công cụ", actions: ["tool:select", "tool:rect", "tool:circle", "tool:polygon", "tool:star", "tool:line", "tool:push", "tool:move"] },
+  {
+    title: "Công cụ",
+    actions: [
+      "tool:select",
+      "tool:rect",
+      "tool:circle",
+      "tool:polygon",
+      "tool:star",
+      "tool:line",
+      "tool:push",
+      "tool:move",
+      "tool:rotate",
+      "tool:scale",
+      "tool:offset",
+      "tool:tape",
+      "tool:followme",
+    ],
+  },
   { title: "Thao tác", actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso", "toggleArc"] },
 ];
 
@@ -75,6 +102,11 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   "tool:line": { key: "l" },
   "tool:push": { key: "p" },
   "tool:move": { key: "m" },
+  "tool:rotate": { key: "o" },
+  "tool:scale": { key: "k" },
+  "tool:offset": { key: "f" },
+  "tool:tape": { key: "t" },
+  "tool:followme": { key: "w" },
   undo: { key: "z", ctrl: true },
   redo: { key: "y", ctrl: true },
   selectAll: { key: "a", ctrl: true },

@@ -283,6 +283,63 @@ export function mirrorAcrossAxis(solids: Solid[], centre: Vec3, axis: 0 | 1 | 2)
   return solids.map((s) => ({ ...s, origin: reflectPoint(s.origin), u: reflectDir(s.u), v: reflectDir(s.v), n: reflectDir(s.n) }));
 }
 
+// Uniform scale around `centre` — grows/shrinks the outline's own stored
+// points (not just a bbox-scale), plus height and any circle/regular radius,
+// so Circle/Polygon/Star stay exact shapes, not just a stretched silhouette.
+export function scaleSolids(solids: Solid[], centre: Vec3, factor: number): Solid[] {
+  return solids.map((s) => ({
+    ...s,
+    origin: cleanVec(add(centre, mul(sub(s.origin, centre), factor))),
+    pts: s.pts.map((p): Vec2 => [clean(p[0] * factor), clean(p[1] * factor)]),
+    height: clean(s.height * factor),
+    circle: s.circle ? { ...s.circle, r: clean(s.circle.r * factor), c: [clean(s.circle.c[0] * factor), clean(s.circle.c[1] * factor)] } : undefined,
+    regular: s.regular
+      ? { ...s.regular, r: clean(s.regular.r * factor), c: [clean(s.regular.c[0] * factor), clean(s.regular.c[1] * factor)] }
+      : undefined,
+  }));
+}
+
+// Offsets a solid's own outline by `distance` (positive = grow outward,
+// negative = shrink inward), returned in the SAME local (u,v) coordinates as
+// `s.pts`. Circle/regular-polygon shapes use their exact formula (stays a
+// true circle/regular polygon); anything else uses a per-vertex miter
+// offset, which can look slightly off on very sharp concave corners. Returns
+// null if the result collapses or self-intersects.
+export function offsetOutline(s: Solid, distance: number): Vec2[] | null {
+  if (s.circle) {
+    const r = s.circle.r + distance;
+    return r > 0.5 ? circlePoints(s.circle.c, r, s.circle.segments) : null;
+  }
+  if (s.regular && !s.regular.star) {
+    const half = Math.PI / s.regular.sides;
+    const apothem = s.regular.r * Math.cos(half) + distance;
+    const r = apothem / Math.cos(half);
+    return r > 0.5 ? polygonPoints(s.regular.c, r, s.regular.sides) : null;
+  }
+  const pts = s.pts;
+  const n = pts.length;
+  if (n < 3) return null;
+  const sub2 = (a: Vec2, b: Vec2): Vec2 => [a[0] - b[0], a[1] - b[1]];
+  const len2 = (a: Vec2) => Math.hypot(a[0], a[1]);
+  const unit2 = (a: Vec2): Vec2 => {
+    const l = len2(a);
+    return l > 1e-9 ? [a[0] / l, a[1] / l] : [0, 0];
+  };
+  const out = pts.map((p, i): Vec2 => {
+    const prev = pts[(i - 1 + n) % n];
+    const next = pts[(i + 1) % n];
+    const e1 = unit2(sub2(p, prev));
+    const e2 = unit2(sub2(next, p));
+    const n1: Vec2 = [e1[1], -e1[0]];
+    const n2: Vec2 = [e2[1], -e2[0]];
+    const bis = unit2([n1[0] + n2[0], n1[1] + n2[1]]);
+    const cosHalf = bis[0] * n1[0] + bis[1] * n1[1];
+    const scale = cosHalf > 0.2 ? distance / cosHalf : distance;
+    return [clean(p[0] + bis[0] * scale), clean(p[1] + bis[1] * scale)];
+  });
+  return Math.abs(signedArea(out)) > 1 && !selfIntersects(out) ? out : null;
+}
+
 export interface SnapPoint {
   p: Vec3;
   label: string;

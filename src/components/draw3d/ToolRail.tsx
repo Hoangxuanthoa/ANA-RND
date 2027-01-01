@@ -4,7 +4,7 @@
 // hover gives the name + shortcut + a short description. Which tools show
 // here is user-configurable (see ToolVisibilitySettings.tsx).
 import { useState } from "react";
-import { Box, Circle, Hexagon, Move, MousePointer2, PenTool, RectangleHorizontal, Star } from "lucide-react";
+import { Box, Circle, Hexagon, Layers, Maximize2, Move, MousePointer2, PenTool, RectangleHorizontal, RotateCw, Ruler, Spline, Star } from "lucide-react";
 import type { Tool } from "@/lib/draw3d/engine";
 import { describeBinding, type ActionId, type ShortcutMap } from "@/lib/draw3d/shortcuts";
 import type { ToolVisibility } from "@/lib/draw3d/toolVisibility";
@@ -18,6 +18,11 @@ export const TOOL_ITEMS: { key: Tool; label: string; action: ActionId; hint: str
   { key: "line", label: "Đường viền", action: "tool:line", hint: "Vẽ đường viền nhiều điểm (thẳng hoặc cung) rồi khép lại.", Icon: PenTool },
   { key: "push", label: "Đẩy / kéo", action: "tool:push", hint: "Bấm vào một mặt rồi kéo thành khối, hoặc đẩy/kéo lại.", Icon: Box },
   { key: "move", label: "Di chuyển", action: "tool:move", hint: "Di chuyển (giữ Ctrl để sao chép).", Icon: Move },
+  { key: "rotate", label: "Xoay (tự do)", action: "tool:rotate", hint: "Bấm tâm xoay, kéo để chỉnh góc, hoặc gõ số độ.", Icon: RotateCw },
+  { key: "scale", label: "Phóng to / thu nhỏ", action: "tool:scale", hint: "Bấm vào khối rồi kéo ra/vào quanh tâm của nó, hoặc gõ hệ số.", Icon: Maximize2 },
+  { key: "offset", label: "Offset", action: "tool:offset", hint: "Tạo một biên cách đều outline hiện có (âm = thu vào trong).", Icon: Layers },
+  { key: "tape", label: "Thước đo", action: "tool:tape", hint: "Đo khoảng cách giữa 2 điểm.", Icon: Ruler },
+  { key: "followme", label: "Follow Me", action: "tool:followme", hint: "Đang phát triển — chưa dùng được.", Icon: Spline },
 ];
 
 function RailButton({
