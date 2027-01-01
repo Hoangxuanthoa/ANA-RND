@@ -19,9 +19,11 @@ export interface Solid {
   soft: number[]; // outline vertices that are inside a curve (no edge, no snap)
   circle?: { c: Vec2; r: number; segments?: number }; // segments: undefined = the default 64
   // Present for a Polygon/Star-tool outline (kind stays "poly") so a later
-  // resize regenerates a clean regular shape instead of just bbox-scaling
-  // the stored points. `star` absent = regular polygon; present = star.
-  regular?: { c: Vec2; sides: number; star?: { innerRatio: number } };
+  // resize, or a later change to `sides`, regenerates a clean regular shape
+  // instead of just bbox-scaling the stored points. `r` is the circumradius
+  // (kept exact — a polygon's bbox isn't reliably 2×r for every side count).
+  // `star` absent = regular polygon; present = star.
+  regular?: { c: Vec2; r: number; sides: number; star?: { innerRatio: number } };
   height: number; // >= 0; 0 = a flat face not pulled yet
 }
 
@@ -213,7 +215,7 @@ export function resizeOutline(s: Solid, width: number, depth: number): Solid {
   if (s.regular) {
     const r = width / 2;
     const pts = s.regular.star ? starPoints(s.regular.c, r, r * s.regular.star.innerRatio, s.regular.sides) : polygonPoints(s.regular.c, r, s.regular.sides);
-    return { ...s, pts };
+    return { ...s, regular: { ...s.regular, r }, pts };
   }
   const [w, d] = outlineSize(s);
   const x0 = Math.min(...s.pts.map((p) => p[0]));

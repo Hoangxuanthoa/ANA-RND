@@ -93,6 +93,16 @@ function SizeFields({ solid, engine }: { solid: Solid; engine: DrawEngine }) {
       <>
         <NumberBox label="Đường kính" value={solid.circle.r * 2} onCommit={(v) => set(v, v, solid.height)} />
         <NumberBox label="Cao / dày" value={solid.height} onCommit={(v) => set(width, depth, v)} />
+        <NumberBox label="Số đoạn" value={solid.circle.segments ?? 64} onCommit={(v) => engine.setSolidSides(solid.id, v)} />
+      </>
+    );
+  }
+  if (solid.regular) {
+    return (
+      <>
+        <NumberBox label="Đường kính" value={solid.regular.r * 2} onCommit={(v) => set(v, v, solid.height)} />
+        <NumberBox label="Cao / dày" value={solid.height} onCommit={(v) => set(width, depth, v)} />
+        <NumberBox label={solid.regular.star ? "Số cánh" : "Số cạnh"} value={solid.regular.sides} onCommit={(v) => engine.setSolidSides(solid.id, v)} />
       </>
     );
   }
@@ -292,6 +302,7 @@ export default function DrawPage() {
         <ToolButton onClick={() => engine?.setView("top")}>Trên</ToolButton>
         <ToolButton onClick={() => engine?.setView("front")}>Trước</ToolButton>
         <ToolButton onClick={() => engine?.setView("right")}>Phải</ToolButton>
+        <ToolButton title="Bật / tắt ô lưới" active={state?.gridVisible} onClick={() => engine?.toggleGrid()}>Lưới</ToolButton>
         <span className="ml-auto" />
         <ToolButton title="Xoá hết (Ctrl+Z để lấy lại)" disabled={!state?.solids.length} onClick={() => engine?.clearAll()}>Bản vẽ mới</ToolButton>
         <ToolButton title="Cài đặt phím tắt" onClick={() => setShowShortcuts(true)}>⚙ Phím tắt</ToolButton>

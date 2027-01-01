@@ -70,6 +70,7 @@ export interface EngineState {
   polygonSides: number;
   starPoints: number;
   circleSegments: number;
+  gridVisible: boolean;
 }
 
 interface Snap {
@@ -85,6 +86,7 @@ type Action =
   | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null };
 
 const STORAGE_KEY = "ana-ve3d-v1";
+const GRID_VISIBLE_KEY = "ana-ve3d-grid-visible-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
 const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4 };
@@ -102,6 +104,14 @@ function loadSolids(): Solid[] {
     return Array.isArray(data) ? data : [];
   } catch {
     return [];
+  }
+}
+
+function loadGridVisible(): boolean {
+  try {
+    return localStorage.getItem(GRID_VISIBLE_KEY) !== "0";
+  } catch {
+    return true;
   }
 }
 
@@ -130,6 +140,8 @@ export class DrawEngine {
   private controls: OrbitControls;
   private solidLayer = new THREE.Group();
   private overlay = new THREE.Group();
+  private grid!: THREE.GridHelper;
+  private gridVisible = loadGridVisible();
   private raycaster = new THREE.Raycaster();
   private pointer = { x: 0, y: 0, downX: 0, downY: 0, down: false, inside: false };
   private lastSnap: Snap | null = null;
@@ -162,12 +174,19 @@ export class DrawEngine {
     sun.position.set(600, -900, 1600);
     this.scene.add(sun);
 
-    const grid = new THREE.GridHelper(4000, 40, 0xbfc4bb, 0xdde0d9);
-    grid.rotation.x = Math.PI / 2;
-    grid.position.z = -0.4;
-    this.scene.add(grid);
-    ([[COLORS.x, [2000, 0, 0]], [COLORS.y, [0, 2000, 0]], [COLORS.z, [0, 0, 2000]]] as const).forEach(([color, end]) => {
-      this.scene.add(this.makeLine([[0, 0, 0], end as unknown as Vec3], color));
+    this.grid = new THREE.GridHelper(4000, 40, 0xbfc4bb, 0xdde0d9);
+    this.grid.rotation.x = Math.PI / 2;
+    this.grid.position.z = -0.4;
+    this.grid.visible = this.gridVisible;
+    this.scene.add(this.grid);
+    // "Infinite" axes, SketchUp style: solid on the positive half, dashed on
+    // the negative half — AXIS_LEN is just far enough past any sane zoom.
+    const AXIS_LEN = 200000;
+    ([[COLORS.x, [1, 0, 0]], [COLORS.y, [0, 1, 0]], [COLORS.z, [0, 0, 1]]] as const).forEach(([color, dir]) => {
+      const positive = mul(dir as Vec3, AXIS_LEN);
+      const negative = mul(dir as Vec3, -AXIS_LEN);
+      this.scene.add(this.makeLine([[0, 0, 0], positive], color));
+      this.scene.add(this.makeDashedLine([[0, 0, 0], negative], color));
     });
     this.scene.add(this.solidLayer, this.overlay);
 
@@ -381,6 +400,39 @@ export class DrawEngine {
     this.emit();
   }
 
+  toggleGrid() {
+    this.gridVisible = !this.gridVisible;
+    this.grid.visible = this.gridVisible;
+    try {
+      localStorage.setItem(GRID_VISIBLE_KEY, this.gridVisible ? "1" : "0");
+    } catch {
+      // Storage full or blocked: the toggle just won't survive reload.
+    }
+    this.emit();
+  }
+
+  // Regenerates an existing circle/polygon/star solid with a new segment,
+  // side, or point count — keeping its centre and radius.
+  setSolidSides(id: string, n: number) {
+    this.commit(
+      this.solids.map((s) => {
+        if (s.id !== id) return s;
+        if (s.circle) {
+          const segments = Math.min(Math.max(Math.round(n), 3), 128);
+          return { ...s, circle: { ...s.circle, segments }, pts: circlePoints(s.circle.c, s.circle.r, segments) };
+        }
+        if (s.regular) {
+          const sides = Math.min(Math.max(Math.round(n), 3), s.regular.star ? 24 : 48);
+          const pts = s.regular.star
+            ? starPoints(s.regular.c, s.regular.r, s.regular.r * s.regular.star.innerRatio, sides)
+            : polygonPoints(s.regular.c, s.regular.r, sides);
+          return { ...s, regular: { ...s.regular, sides }, pts };
+        }
+        return s;
+      }),
+    );
+  }
+
   // ---------- state ----------
 
   private chosen = () => this.solids.filter((s) => this.selection.has(s.id));
@@ -432,6 +484,7 @@ export class DrawEngine {
       polygonSides: this.polygonSideCount,
       starPoints: this.starPointCount,
       circleSegments: this.circleSegmentCount,
+      gridVisible: this.gridVisible,
     });
   }
 
@@ -869,9 +922,9 @@ export class DrawEngine {
           const n = this.circleSegmentCount;
           this.addSolid("circle", a.plane, circlePoints([0, 0], r, n), Array.from({ length: n }, (_, i) => i), { c: [0, 0], r, segments: n });
         } else if (a.shape === "polygon") {
-          this.addSolid("poly", a.plane, polygonPoints([0, 0], r, a.sides), [], undefined, { c: [0, 0], sides: a.sides });
+          this.addSolid("poly", a.plane, polygonPoints([0, 0], r, a.sides), [], undefined, { c: [0, 0], r, sides: a.sides });
         } else {
-          this.addSolid("poly", a.plane, starPoints([0, 0], r, r * 0.5, a.sides), [], undefined, { c: [0, 0], sides: a.sides, star: { innerRatio: 0.5 } });
+          this.addSolid("poly", a.plane, starPoints([0, 0], r, r * 0.5, a.sides), [], undefined, { c: [0, 0], r, sides: a.sides, star: { innerRatio: 0.5 } });
         }
         this.allowRetype((t) => {
           this.action = a;
@@ -1090,6 +1143,17 @@ export class DrawEngine {
   private makeLine(points: Vec3[], color: number, onTop = false): THREE.Line {
     const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points.map(vec)), new THREE.LineBasicMaterial({ color, depthTest: !onTop }));
     if (onTop) line.renderOrder = 10;
+    return line;
+  }
+
+  // Used for the negative half of each "infinite" axis (SketchUp dashes the
+  // negative direction). dashSize/gapSize are in world mm.
+  private makeDashedLine(points: Vec3[], color: number, dashSize = 60, gapSize = 40): THREE.Line {
+    const line = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(points.map(vec)),
+      new THREE.LineDashedMaterial({ color, dashSize, gapSize }),
+    );
+    line.computeLineDistances();
     return line;
   }
 
