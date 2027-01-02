@@ -14,9 +14,12 @@ import {
   dot,
   edgeRefs,
   edgesOfFace,
+  entityCentre,
+  entityPointIndices,
   faceNormal,
   fromPlane,
   length,
+  moveEntityPoints,
   mul,
   planeFrom,
   pointInPolygon,
@@ -27,7 +30,9 @@ import {
   mirrorAcrossAxis,
   offsetOutline,
   rotate90,
+  rotateEntityPoints,
   rotateSolidsByAngle,
+  scaleEntityPoints,
   scaleSolids,
   selfIntersects,
   signedArea,
@@ -111,6 +116,7 @@ export interface EngineState {
   activeGroupName: string | null;
   activeGroupKind: "group" | "component" | null;
   hasHidden: boolean;
+  showHiddenGeometry: boolean;
   contextMenu: ContextMenuState | null;
   entityPick: EntityPick | null;
 }
@@ -141,7 +147,15 @@ type Action =
   | { kind: "rotate"; plane: Plane; centre: Vec3; angle: number; ids: string[] }
   | { kind: "scale"; centre: Vec3; d0: number; factor: number; ids: string[] }
   | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
-  | { kind: "tape"; from: Vec3; to: Vec3 };
+  | { kind: "tape"; from: Vec3; to: Vec3 }
+  // Move/Rotate/Scale applied to just one picked face/edge's own points
+  // instead of the whole solid — see entityPointIndices() in model.ts for
+  // what that can and can't represent. `plane` is the solid's own (u,v,n)
+  // frame, reused so cursor movement projects into the same local 2D space
+  // `indices` live in.
+  | { kind: "moveEntity"; solidId: string; indices: number[]; plane: Plane; base: Vec2; to: Vec2 }
+  | { kind: "rotateEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; angle: number }
+  | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number };
 
 // A single face or edge picked out on its own — SketchUp's own click scheme
 // for ungrouped geometry: 1 click = just that face/edge, 2 clicks = it plus
@@ -170,6 +184,7 @@ const COLORS = {
   z: 0x2b6cd4,
   entity: 0x0a5fff, // selected/picked edges — dark blue, matches SketchUp
   stipple: 0x000000, // selected-face dot grid — black, matches SketchUp (not blue)
+  ghost: 0x999999, // hidden object/geometry, shown as small dashes when "Hình học đã ẩn" is on
 };
 const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
 
@@ -254,6 +269,9 @@ export class DrawEngine {
   // The Group/Component currently open for editing in place (double-click,
   // or "Sửa nhóm/component" in the right-click menu) — see enterGroup().
   private activeGroup: SolidGroup | null = null;
+  // "Xem > Hình học đã ẩn" — shows every hidden object/face/edge as a small
+  // dashed ghost instead of fully invisible, like SketchUp's View menu.
+  private showHiddenGeometry = false;
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
   // A bold preview of whatever edge is under the cursor in the Select tool,
@@ -393,7 +411,10 @@ export class DrawEngine {
     this.copyMode = false;
     this.arcMode = tool === "arc"; // the "Cung" tool is just "line" with every segment an arc
     this.redoWith = null;
-    this.entityPick = null;
+    // Kept ONLY when switching straight to Move/Rotate/Scale — that's how
+    // you edit just one face/edge: pick it with Chọn, then switch tool.
+    // Any other tool drops it, same as before.
+    if (tool !== "move" && tool !== "rotate" && tool !== "scale") this.entityPick = null;
     this.hoverEdge = null;
     this.clickCount = 0;
     this.lockedPlaneAxis = null;
@@ -864,6 +885,7 @@ export class DrawEngine {
       activeGroupName: this.activeGroup?.name ?? null,
       activeGroupKind: this.activeGroup?.kind ?? null,
       hasHidden: this.solids.some((s) => this.isHidden(s)),
+      showHiddenGeometry: this.showHiddenGeometry,
       contextMenu: this.contextMenuState,
       entityPick: this.entityPick,
     });
@@ -887,7 +909,7 @@ export class DrawEngine {
               ? (this.entityPick.curve ? "cả đường tròn" : "1 cạnh") + (this.entityPick.withFaces ? " + mặt liền kề" : "")
               : (this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`) +
                 (this.entityPick.withBorder ? " + viền ngoài" : "");
-          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}” (chỉ xem — di chuyển/sửa từng mặt/cạnh sẽ làm ở bước sau). Bấm 3 lần liên tiếp để chọn cả khối (như Di chuyển/Xoay vẫn dùng).`;
+          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to để sửa riêng nó (không áp dụng cho mặt trên/đáy hay đường tròn). Bấm 3 lần liên tiếp để chọn cả khối.`;
         }
         return "1 lần bấm = chọn riêng 1 mặt/cạnh, 2 lần = +viền/mặt liền kề, 3 lần = chọn cả khối (giống SketchUp). Shift = chọn thêm khi bấm 3 lần. Xoay hình: giữ chuột phải.";
       case "eraser":
@@ -918,13 +940,19 @@ export class DrawEngine {
           ? `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`
           : "Bấm vào một mặt để kéo dày / đẩy vào.";
       case "move":
+        if (a?.kind === "moveEntity") return "Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên.";
+        if (this.entityPick) return "Bấm để di chuyển riêng mặt/cạnh đã chọn (chỉ áp dụng cho mặt bên hoặc cạnh, không phải mặt trên/đáy hay đường tròn).";
         return a
           ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
           : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
       case "rotate":
+        if (a?.kind === "rotateEntity") return "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter — chỉ mặt/cạnh đã chọn riêng xoay quanh tâm của nó.";
+        if (this.entityPick) return "Bấm để xoay riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).";
         if (!a) return "Bấm tâm xoay (trên sàn hoặc trên một mặt).";
         return `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`;
       case "scale":
+        if (a?.kind === "scaleEntity") return "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter — chỉ mặt/cạnh đã chọn riêng đổi cỡ quanh tâm của nó.";
+        if (this.entityPick) return "Bấm để phóng to/thu nhỏ riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).";
         return a ? "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter." : "Bấm vào một khối để bắt đầu phóng to/thu nhỏ quanh tâm của nó.";
       case "offset":
         return a ? "Kéo ra/vào rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một khối để tạo biên cách đều (âm = thu vào trong).";
@@ -948,6 +976,9 @@ export class DrawEngine {
     if (a.kind === "scale") return ["Tỉ lệ", `${Math.round(a.factor * 1000) / 10}%`];
     if (a.kind === "offset") return ["Khoảng offset (mm)", fmt(a.distance)];
     if (a.kind === "tape") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.from)))];
+    if (a.kind === "moveEntity") return ["Khoảng cách (mm)", fmt(Math.hypot(a.to[0] - a.base[0], a.to[1] - a.base[1]))];
+    if (a.kind === "rotateEntity") return ["Góc xoay (độ)", fmt(a.angle)];
+    if (a.kind === "scaleEntity") return ["Tỉ lệ", `${Math.round(a.factor * 1000) / 10}%`];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
     return ["Chiều dài đoạn (mm)", to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
   }
@@ -974,6 +1005,21 @@ export class DrawEngine {
     const solid = hit && byId.get(hit.object.userData.id);
     if (!solid || hit.faceIndex == null) return null;
     return { solid, face: (hit.object.userData.faces as FaceId[])[hit.faceIndex], point: arr(hit.point) };
+  }
+
+  // The solid + outline-point indices behind the CURRENT entityPick, if
+  // there is one and it's something entityPointIndices() can actually
+  // represent (not a top/bottom cap, not a circle/sweep/open path — see its
+  // own comment in model.ts). Move/Rotate/Scale check this first so picking
+  // a face/edge with Chọn, then switching tool, edits just that entity.
+  private pickedEntityIndices(): { solid: Solid; indices: number[] } | null {
+    if (!this.entityPick) return null;
+    const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
+    if (!solid) return null;
+    const target =
+      this.entityPick.kind === "face" ? { kind: "face" as const, face: this.entityPick.face } : { kind: "edge" as const, a: this.entityPick.a, b: this.entityPick.b };
+    const indices = entityPointIndices(solid, target);
+    return indices ? { solid, indices } : null;
   }
 
   private visible(p: Vec3): boolean {
@@ -1187,6 +1233,12 @@ export class DrawEngine {
   unhideAll() {
     if (!this.solids.some((s) => this.isHidden(s))) return;
     this.commit(this.solids.map((s) => (this.isHidden(s) ? { ...s, hidden: false, hiddenFaces: undefined, hiddenEdgeKeys: undefined } : s)));
+  }
+
+  toggleHiddenGeometry() {
+    this.showHiddenGeometry = !this.showHiddenGeometry;
+    this.drawOverlay();
+    this.emit();
   }
 
   private isHidden(s: Solid): boolean {
@@ -1482,6 +1534,16 @@ export class DrawEngine {
       }
       this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
     } else if (this.tool === "move") {
+      const picked = this.pickedEntityIndices();
+      if (picked) {
+        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
+        const found = this.pointOnPlane(plane);
+        if (found) this.action = { kind: "moveEntity", solidId: picked.solid.id, indices: picked.indices, plane, base: found.q, to: found.q };
+        this.rebuild();
+        this.hover();
+        this.emit();
+        return;
+      }
       const snap = this.findSnap();
       const hit = this.pickFace();
       const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
@@ -1492,6 +1554,17 @@ export class DrawEngine {
       this.action = { kind: "move", base, to: base, ids: [...this.selection], axis: null };
       this.rebuild();
     } else if (this.tool === "rotate") {
+      const picked = this.pickedEntityIndices();
+      if (picked) {
+        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
+        const centreWorld = entityCentre(picked.solid, picked.indices);
+        const centre = toPlane(plane, centreWorld);
+        this.action = { kind: "rotateEntity", solidId: picked.solid.id, indices: picked.indices, plane, centre, angle: 0 };
+        this.rebuild();
+        this.hover();
+        this.emit();
+        return;
+      }
       const snap = this.findSnap();
       const hit = this.pickFace();
       const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
@@ -1506,6 +1579,21 @@ export class DrawEngine {
       this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, ids: [...this.selection] };
       this.rebuild();
     } else if (this.tool === "scale") {
+      const picked = this.pickedEntityIndices();
+      if (picked) {
+        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
+        const centreWorld = entityCentre(picked.solid, picked.indices);
+        const centre = toPlane(plane, centreWorld);
+        const from = this.findSnap()?.p ?? this.pickFace()?.point;
+        const fromLocal = from && toPlane(plane, from);
+        const d0 = fromLocal ? Math.hypot(fromLocal[0] - centre[0], fromLocal[1] - centre[1]) : 0;
+        if (d0 < 0.5) return;
+        this.action = { kind: "scaleEntity", solidId: picked.solid.id, indices: picked.indices, plane, centre, d0, factor: 1 };
+        this.rebuild();
+        this.hover();
+        this.emit();
+        return;
+      }
       const hit = this.pickFace();
       const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
       if (under && !this.selection.has(under)) this.selection = new Set([under]);
@@ -1683,6 +1771,18 @@ export class DrawEngine {
       const from = fromPlane(a.plane, [0, 0]);
       const perPixel = vec(from).distanceTo(this.camera.position) / this.host.clientHeight / 1.4;
       a.distance = Math.round((a.downY - this.pointer.y) * perPixel);
+    } else if (a.kind === "moveEntity") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.to = found.q;
+      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "rotateEntity") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.angle = clean((Math.atan2(found.q[1] - a.centre[1], found.q[0] - a.centre[0]) * 180) / Math.PI);
+      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "scaleEntity") {
+      const found = this.pointOnPlane(a.plane);
+      if (found) a.factor = clean(Math.max(Math.hypot(found.q[0] - a.centre[0], found.q[1] - a.centre[1]) / a.d0, 0.02));
+      this.lastSnap = found?.snap ?? null;
     } else {
       const snap = this.findSnap();
       const free = snap?.p ?? this.rayOnPlane(a.from, [0, 0, 1]) ?? this.rayOnPlane(a.from, arr(this.camera.getWorldDirection(new THREE.Vector3())));
@@ -1819,6 +1919,38 @@ export class DrawEngine {
           }
         }
       } else this.rebuild();
+    } else if (a.kind === "moveEntity") {
+      const [dx, dy] = [a.to[0] - a.base[0], a.to[1] - a.base[1]];
+      const dist = Math.hypot(dx, dy) || 1;
+      const delta: Vec2 = numbers.length ? [(dx / dist) * numbers[0], (dy / dist) * numbers[0]] : [dx, dy];
+      if (Math.hypot(delta[0], delta[1]) > 0.05) {
+        const moved = this.solids.map((s) => (s.id === a.solidId ? moveEntityPoints(s, a.indices, delta) : s));
+        this.commit(this.syncComponentEdit(a.solidId, moved, (sib) => moveEntityPoints(sib, a.indices, delta)));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
+    } else if (a.kind === "rotateEntity") {
+      const angle = numbers.length ? numbers[0] : a.angle;
+      if (Math.abs(angle) > 0.05) {
+        const rotated = this.solids.map((s) => (s.id === a.solidId ? rotateEntityPoints(s, a.indices, a.centre, angle) : s));
+        this.commit(this.syncComponentEdit(a.solidId, rotated, (sib) => rotateEntityPoints(sib, a.indices, a.centre, angle)));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
+    } else if (a.kind === "scaleEntity") {
+      const factor = numbers.length ? numbers[0] : a.factor;
+      if (Math.abs(factor - 1) > 0.01 && factor > 0.02) {
+        const scaled = this.solids.map((s) => (s.id === a.solidId ? scaleEntityPoints(s, a.indices, a.centre, factor) : s));
+        this.commit(this.syncComponentEdit(a.solidId, scaled, (sib) => scaleEntityPoints(sib, a.indices, a.centre, factor)));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
     } else {
       // Tape measure: a read-only distance reading, nothing to commit.
       this.rebuild();
@@ -1897,7 +2029,8 @@ export class DrawEngine {
     if (autoFinish && a?.kind === "line" && a.pts.length >= 2) {
       return this.finishLine(a, false);
     }
-    const hidOriginals = a?.kind === "move" || a?.kind === "rotate" || a?.kind === "scale";
+    const hidOriginals =
+      a?.kind === "move" || a?.kind === "rotate" || a?.kind === "scale" || a?.kind === "moveEntity" || a?.kind === "rotateEntity" || a?.kind === "scaleEntity";
     this.action = null;
     this.typed = "";
     if (hidOriginals) this.rebuild();
@@ -2193,7 +2326,11 @@ export class DrawEngine {
     // shown by the transformed preview instead.
     const a = this.action;
     const hidden =
-      (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale" ? new Set(a.ids) : null;
+      (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale"
+        ? new Set(a.ids)
+        : a?.kind === "moveEntity" || a?.kind === "rotateEntity" || a?.kind === "scaleEntity"
+          ? new Set([a.solidId])
+          : null;
     for (const s of this.solids) {
       if (s.hidden || hidden?.has(s.id)) continue;
       // Editing a Group/Component in place: everything outside it dims, so
@@ -2315,6 +2452,30 @@ export class DrawEngine {
     const loop = (plane: Plane, pts: Vec2[], color = COLORS.preview) =>
       this.overlay.add(this.makeLine([...pts, pts[0]].map((p) => fromPlane(plane, p)), color, true));
 
+    // "Xem > Hình học đã ẩn" — every hidden object/face/edge as a small
+    // dashed ghost, same idea as SketchUp's View menu. Visual only: a ghost
+    // isn't part of solidLayer, so it stays non-interactive (not pickable);
+    // "Hiện tất cả" is still the only way to bring something back for now.
+    if (this.showHiddenGeometry) {
+      const dashed = (e: EdgeRef) => this.overlay.add(this.makeDashedLine(e.curve ? [...e.curve, e.curve[0]] : [e.a, e.b], COLORS.ghost, 8, 6));
+      for (const s of this.solids) {
+        if (s.hidden) {
+          for (const e of edgeRefs([s])) dashed(e);
+          continue;
+        }
+        for (const face of s.hiddenFaces ?? []) {
+          for (const e of edgesOfFace(s, face)) {
+            if (!s.hiddenEdgeKeys?.includes(e.key)) dashed(e);
+          }
+        }
+        if (s.hiddenEdgeKeys?.length) {
+          for (const e of edgeRefs([s])) {
+            if (s.hiddenEdgeKeys.includes(e.key)) dashed(e);
+          }
+        }
+      }
+    }
+
     if (a?.kind === "rect") loop(a.plane, [[0, 0], [a.end[0], 0], a.end, [0, a.end[1]]]);
     if (a?.kind === "circle" && a.r > 0) {
       const pts =
@@ -2381,6 +2542,21 @@ export class DrawEngine {
       const source = this.solids.find((s) => s.id === a.sourceId);
       const pts = source && offsetOutline(source, a.distance);
       if (pts) loop(a.plane, pts, COLORS.pick);
+    }
+    if (a?.kind === "moveEntity") {
+      this.rebuild();
+      const solid = this.solids.find((s) => s.id === a.solidId);
+      if (solid) this.overlay.add(...this.solidObjects(moveEntityPoints(solid, a.indices, [a.to[0] - a.base[0], a.to[1] - a.base[1]]), true));
+    }
+    if (a?.kind === "rotateEntity") {
+      this.rebuild();
+      const solid = this.solids.find((s) => s.id === a.solidId);
+      if (solid) this.overlay.add(...this.solidObjects(rotateEntityPoints(solid, a.indices, a.centre, a.angle), true));
+    }
+    if (a?.kind === "scaleEntity") {
+      this.rebuild();
+      const solid = this.solids.find((s) => s.id === a.solidId);
+      if (solid) this.overlay.add(...this.solidObjects(scaleEntityPoints(solid, a.indices, a.centre, a.factor), true));
     }
     if (a?.kind === "tape") {
       this.overlay.add(this.makeLine([a.from, a.to], COLORS.pick, true));
@@ -2518,7 +2694,7 @@ export class DrawEngine {
   }
 
   private stippleFace(solid: Solid, face: FaceId, color: number) {
-    const SPACING = 16; // mm between dots
+    const SPACING = 20; // mm between dots
     const pts: Vec3[] = [];
     if (face === "top" || face === "bottom") {
       const h = face === "top" ? solid.height : 0;
@@ -2563,7 +2739,9 @@ export class DrawEngine {
     if (!pts.length) return;
     const points = new THREE.Points(
       new THREE.BufferGeometry().setFromPoints(pts.map(vec)),
-      new THREE.PointsMaterial({ color, size: 3 * window.devicePixelRatio, sizeAttenuation: false, depthTest: false }),
+      // Small — SketchUp's own selected-face stipple is a light dusting of
+      // fine dots, not a heavy/dense fill.
+      new THREE.PointsMaterial({ color, size: 1.3 * window.devicePixelRatio, sizeAttenuation: false, depthTest: false }),
     );
     points.renderOrder = 8;
     this.overlay.add(points);

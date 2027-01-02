@@ -338,7 +338,19 @@ function MenuEntry({
   );
 }
 
-function MenuItem({ onClick, disabled, shortcut, children }: { onClick: () => void; disabled?: boolean; shortcut?: string; children: React.ReactNode }) {
+function MenuItem({
+  onClick,
+  disabled,
+  shortcut,
+  checked,
+  children,
+}: {
+  onClick: () => void;
+  disabled?: boolean;
+  shortcut?: string;
+  checked?: boolean;
+  children: React.ReactNode;
+}) {
   return (
     <button
       type="button"
@@ -346,7 +358,10 @@ function MenuItem({ onClick, disabled, shortcut, children }: { onClick: () => vo
       onClick={onClick}
       className="flex w-full items-center justify-between gap-6 px-3 py-1.5 text-left text-[13px] text-text hover:bg-bg disabled:opacity-40 disabled:hover:bg-transparent"
     >
-      <span>{children}</span>
+      <span className="flex items-center gap-2">
+        {checked !== undefined && <span className="w-3 text-accent">{checked ? "✓" : ""}</span>}
+        {children}
+      </span>
       {shortcut && <span className="text-[11px] font-medium text-text-faint">{shortcut}</span>}
     </button>
   );
@@ -420,6 +435,11 @@ function MenuBar({
         <MenuItem onClick={() => run(() => engine?.setView("front"))}>Trước</MenuItem>
         <MenuItem onClick={() => run(() => engine?.setView("right"))}>Phải</MenuItem>
         <MenuItem onClick={() => run(() => engine?.zoomExtents())}>Xem hết bản vẽ (Zoom Extents)</MenuItem>
+      </MenuEntry>
+      <MenuEntry label="Xem" open={open === "view"} onOpen={() => setOpen(open === "view" ? null : "view")} onHoverSwitch={() => open && setOpen("view")}>
+        <MenuItem checked={!!state?.showHiddenGeometry} onClick={() => run(() => engine?.toggleHiddenGeometry())}>
+          Hình học đã ẩn (Hidden Geometry)
+        </MenuItem>
       </MenuEntry>
       <MenuEntry label="Cửa sổ" open={open === "window"} onOpen={() => setOpen(open === "window" ? null : "window")} onHoverSwitch={() => open && setOpen("window")}>
         <MenuItem onClick={() => run(onTogglePanel)}>{showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"}</MenuItem>
