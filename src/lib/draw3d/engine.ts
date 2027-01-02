@@ -162,9 +162,8 @@ type Action =
 // its immediate border (a face's surrounding edges, or an edge's touching
 // faces), 3 clicks = the whole connected solid (handled separately, via
 // `selection`, since that's also what Move/Rotate/Scale/etc. already act
-// on). View-only for now — picking an entity doesn't yet let you move/edit
-// just that face/edge; it's the groundwork for later, real per-entity
-// editing.
+// on). Switching to Move/Rotate/Scale while one is picked edits just that
+// face/edge — see entityPointIndices() in model.ts for what that covers.
 export type EntityPick =
   | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
   | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[]; key: string };
@@ -909,7 +908,14 @@ export class DrawEngine {
               ? (this.entityPick.curve ? "cả đường tròn" : "1 cạnh") + (this.entityPick.withFaces ? " + mặt liền kề" : "")
               : (this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`) +
                 (this.entityPick.withBorder ? " + viền ngoài" : "");
-          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to để sửa riêng nó (không áp dụng cho mặt trên/đáy hay đường tròn). Bấm 3 lần liên tiếp để chọn cả khối.`;
+          const pick = this.entityPick;
+          const limit =
+            pick.kind === "face" && (pick.face === "top" || pick.face === "bottom")
+              ? "Di chuyển sẽ đẩy riêng mặt này theo phương đứng, như Đẩy/kéo; Xoay/Phóng to vẫn áp dụng cho cả khối"
+              : pick.kind === "edge" && pick.curve
+                ? "không áp dụng cho đường tròn"
+                : "Di chuyển/Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối (không kéo theo chiều cao được)";
+          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to (${limit}). Bấm 3 lần liên tiếp để chọn cả khối.`;
         }
         return "1 lần bấm = chọn riêng 1 mặt/cạnh, 2 lần = +viền/mặt liền kề, 3 lần = chọn cả khối (giống SketchUp). Shift = chọn thêm khi bấm 3 lần. Xoay hình: giữ chuột phải.";
       case "eraser":
@@ -941,7 +947,11 @@ export class DrawEngine {
           : "Bấm vào một mặt để kéo dày / đẩy vào.";
       case "move":
         if (a?.kind === "moveEntity") return "Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên.";
-        if (this.entityPick) return "Bấm để di chuyển riêng mặt/cạnh đã chọn (chỉ áp dụng cho mặt bên hoặc cạnh, không phải mặt trên/đáy hay đường tròn).";
+        if (a?.kind === "push" && this.entityPick)
+          return `Kéo theo phương đứng rồi bấm để chốt, hoặc gõ số mm rồi Enter — mặt đối diện đứng yên. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới" : "tách riêng phần mới"}.`;
+        if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom"))
+          return "Bấm rồi kéo theo phương đứng để đẩy riêng mặt này (như Đẩy/kéo, mặt đối diện đứng yên).";
+        if (this.entityPick) return "Bấm để di chuyển riêng mặt/cạnh đã chọn trong mặt phẳng đáy của khối (không kéo theo chiều cao được, không áp dụng cho đường tròn).";
         return a
           ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
           : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
@@ -1421,10 +1431,10 @@ export class DrawEngine {
 
   // 1 or 2 clicks in the Select tool: picks out ONE face or ONE edge (the
   // nearer of the two under the cursor) as its own entity — highlighted, and
-  // described in the hint text, but not yet something Move/Rotate/etc. can
-  // act on individually (see the EntityPick comment above). `withNeighbors`
-  // (2 clicks) also pulls in the face's border edges, or the edge's
-  // touching face(s).
+  // switching to Move/Rotate/Scale then acts on just it (see pickedEntityIndices
+  // / the EntityPick comment above). `withNeighbors` (2 clicks) also pulls in
+  // the face's border edges, or the edge's touching face(s) — display only,
+  // Move/Rotate/Scale still only ever act on the single picked face/edge.
   private selectEntityAt(withNeighbors: boolean) {
     const edge = this.findEdge();
     const hit = edge ? null : this.pickFace();
@@ -1534,6 +1544,22 @@ export class DrawEngine {
       }
       this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
     } else if (this.tool === "move") {
+      // Picked the top/bottom cap: there's no independent per-vertex height
+      // in this model (both rings share one flat `pts`+`height`), so the
+      // only thing "moving" that face can mean is pushing it along its own
+      // normal with the opposite face staying put — exactly Push/Pull, just
+      // reached from the Move tool too, like SketchUp lets you do.
+      if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom")) {
+        const hit = this.pickFace();
+        if (hit && hit.solid.id === this.entityPick.solidId && hit.face === this.entityPick.face) {
+          const normal = faceNormal(hit.solid, hit.face);
+          this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
+          this.rebuild();
+          this.hover();
+          this.emit();
+          return;
+        }
+      }
       const picked = this.pickedEntityIndices();
       if (picked) {
         const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
@@ -1554,8 +1580,11 @@ export class DrawEngine {
       this.action = { kind: "move", base, to: base, ids: [...this.selection], axis: null };
       this.rebuild();
     } else if (this.tool === "rotate") {
+      // A single point (a post edge) has no span to rotate around its own
+      // centroid — that's just itself, so it would be a silent no-op. Falls
+      // back to the whole-solid rotate below instead, same as top/bottom.
       const picked = this.pickedEntityIndices();
-      if (picked) {
+      if (picked && picked.indices.length >= 2) {
         const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
         const centreWorld = entityCentre(picked.solid, picked.indices);
         const centre = toPlane(plane, centreWorld);
@@ -1579,8 +1608,10 @@ export class DrawEngine {
       this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, ids: [...this.selection] };
       this.rebuild();
     } else if (this.tool === "scale") {
+      // Same reasoning as Rotate above: scaling a single point around itself
+      // is a no-op, so a post edge falls back to the whole-solid scale.
       const picked = this.pickedEntityIndices();
-      if (picked) {
+      if (picked && picked.indices.length >= 2) {
         const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
         const centreWorld = entityCentre(picked.solid, picked.indices);
         const centre = toPlane(plane, centreWorld);
