@@ -105,6 +105,19 @@ export function signedArea(pts: Vec2[]): number {
   return sum / 2;
 }
 
+// Ray-casting point-in-polygon test, local (u,v) coordinates — used to keep
+// only the sample points that land inside a face's own outline when drawing
+// the "selected face" dot-stipple pattern (see Engine.stippleFace).
+export function pointInPolygon(p: Vec2, poly: Vec2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > p[1] !== yj > p[1] && p[0] < ((xj - xi) * (p[1] - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
 export function selfIntersects(pts: Vec2[]): boolean {
   const side = (a: Vec2, b: Vec2, c: Vec2) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
   const n = pts.length;

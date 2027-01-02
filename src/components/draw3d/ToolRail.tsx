@@ -23,6 +23,7 @@ import {
   RulerDimensionLine,
   Spline,
   Star,
+  Waypoints,
 } from "lucide-react";
 import type { Tool } from "@/lib/draw3d/engine";
 import { describeBinding, type ActionId, type ShortcutMap } from "@/lib/draw3d/shortcuts";
@@ -44,7 +45,8 @@ export const TOOL_ITEMS: { key: Tool; label: string; action: ActionId; hint: str
   { key: "circle", label: "Tròn", action: "tool:circle", hint: "Vẽ hình tròn — bấm tâm, gõ bán kính.", Icon: CircleDot, group: "draw" },
   { key: "polygon", label: "Đa giác", action: "tool:polygon", hint: "Vẽ đa giác đều — gõ “số cạnh,bán kính”.", Icon: Hexagon, group: "draw" },
   { key: "star", label: "Ngôi sao", action: "tool:star", hint: "Vẽ ngôi sao — gõ “số cánh,bán kính”.", Icon: Star, group: "draw" },
-  { key: "line", label: "Đường viền", action: "tool:line", hint: "Vẽ đường viền nhiều điểm (thẳng hoặc cung) rồi khép lại.", Icon: Pencil, group: "draw" },
+  { key: "line", label: "Đường viền", action: "tool:line", hint: "Vẽ đường viền nhiều điểm (các đoạn thẳng) rồi khép lại.", Icon: Pencil, group: "draw" },
+  { key: "arc", label: "Cung tròn", action: "tool:arc", hint: "Vẽ đường viền bằng các đoạn cung (bấm điểm cuối, rồi bấm điểm cong qua) rồi khép lại.", Icon: Spline, group: "draw" },
   { key: "push", label: "Đẩy / kéo", action: "tool:push", hint: "Bấm vào một mặt rồi kéo thành khối, hoặc đẩy/kéo lại.", Icon: Box, group: "draw" },
   { key: "move", label: "Di chuyển", action: "tool:move", hint: "Di chuyển (giữ Ctrl để sao chép).", Icon: Move, group: "modify" },
   { key: "rotate", label: "Xoay (tự do)", action: "tool:rotate", hint: "Bấm tâm xoay, kéo để chỉnh góc, hoặc gõ số độ.", Icon: RotateCw, group: "modify" },
@@ -69,7 +71,7 @@ export const TOOL_ITEMS: { key: Tool; label: string; action: ActionId; hint: str
     label: "Follow Me",
     action: "tool:followme",
     hint: "Chọn đường dẫn (1 hình phẳng khép kín) bằng Chọn trước, rồi bấm công cụ này và bấm vào biên dạng cần quét.",
-    Icon: Spline,
+    Icon: Waypoints,
     group: "modify",
   },
   { key: "tape", label: "Thước đo", action: "tool:tape", hint: "Đo khoảng cách giữa 2 điểm.", Icon: RulerDimensionLine, group: "measure" },

@@ -12,6 +12,7 @@ export const DEFAULT_TOOL_VISIBILITY: ToolVisibility = {
   polygon: true,
   star: true,
   line: true,
+  arc: true,
   push: true,
   move: true,
   rotate: true,

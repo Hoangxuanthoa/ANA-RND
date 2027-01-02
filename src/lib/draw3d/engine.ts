@@ -19,6 +19,7 @@ import {
   length,
   mul,
   planeFrom,
+  pointInPolygon,
   polygonPoints,
   pushFace,
   pushSlab,
@@ -38,6 +39,7 @@ import {
   toPlane,
   translate,
   unit,
+  type Box,
   type EdgeRef,
   type FaceId,
   type Plane,
@@ -57,6 +59,7 @@ export type Tool =
   | "polygon"
   | "star"
   | "line"
+  | "arc"
   | "push"
   | "move"
   | "rotate"
@@ -75,6 +78,7 @@ const TOOL_ACTIONS: Partial<Record<ActionId, Tool>> = {
   "tool:polygon": "polygon",
   "tool:star": "star",
   "tool:line": "line",
+  "tool:arc": "arc",
   "tool:push": "push",
   "tool:move": "move",
   "tool:rotate": "rotate",
@@ -150,8 +154,39 @@ const STORAGE_KEY = "ana-ve3d-v1";
 const GROUPS_KEY = "ana-ve3d-groups-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
-const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4, entity: 0xff8c1a };
+const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4, entity: 0x0a5fff };
 const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
+
+// SketchUp-style per-tool cursor: a small crosshair (the actual click point,
+// at the image's top-left, where the cursor "hotspot" sits) plus a simple
+// glyph badge so the pointer itself hints at the active tool, instead of one
+// generic crosshair for everything. "select" keeps the plain system arrow.
+const CURSOR_CROSS = '<path d="M4 0V8M0 4H8" stroke="#1f2a22" stroke-width="1.4"/>';
+const CURSOR_GLYPHS: Record<Tool, string> = {
+  select: "",
+  eraser: '<rect x="9" y="12" width="12" height="8" transform="rotate(-30 15 16)" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  rect: '<rect x="8" y="10" width="13" height="10" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  circle: '<circle cx="15" cy="15" r="6.5" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  polygon: '<path d="M15 9 20.5 12.2 20.5 18.8 15 22 9.5 18.8 9.5 12.2Z" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  star: '<path d="M15 9 16.6 13.2 21 13.2 17.5 15.9 18.8 20.2 15 17.6 11.2 20.2 12.5 15.9 9 13.2 13.4 13.2Z" fill="none" stroke="#1f2a22" stroke-width="1.3"/>',
+  line: '<path d="M8 21 21 9" stroke="#1f2a22" stroke-width="1.6"/><circle cx="8" cy="21" r="1.4" fill="#1f2a22"/><circle cx="21" cy="9" r="1.4" fill="#1f2a22"/>',
+  arc: '<path d="M8 20 Q15 6 22 20" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  push: '<path d="M10 22V13L15 9 20 13V22Z" fill="none" stroke="#1f2a22" stroke-width="1.6"/><path d="M15 3V9M12 6 15 3 18 6" fill="none" stroke="#1f2a22" stroke-width="1.5"/>',
+  move:
+    '<path d="M15 6V24M6 15H24M15 6 12 9M15 6 18 9M15 24 12 21M15 24 18 21M6 15 9 12M6 15 9 18M24 15 21 12M24 15 21 18" stroke="#1f2a22" stroke-width="1.3" fill="none"/>',
+  rotate: '<path d="M9 16A7 7 0 1 1 13 22.4" fill="none" stroke="#1f2a22" stroke-width="1.6"/><path d="M13 22.4 9.5 21.5 11.5 18.3" fill="none" stroke="#1f2a22" stroke-width="1.4"/>',
+  scale: '<path d="M9 21 21 9M21 9H15M21 9V15" fill="none" stroke="#1f2a22" stroke-width="1.6"/>',
+  offset: '<rect x="8" y="8" width="10" height="10" fill="none" stroke="#1f2a22" stroke-width="1.4"/><rect x="12" y="12" width="10" height="10" fill="none" stroke="#1f2a22" stroke-width="1.4"/>',
+  tape: '<path d="M7 20 20 7" stroke="#1f2a22" stroke-width="1.6"/><path d="M10 17 12 19M13 14 15 16M16 11 18 13" stroke="#1f2a22" stroke-width="1.2"/>',
+  followme:
+    '<path d="M8 20Q8 10 16 10Q22 10 22 15" fill="none" stroke="#1f2a22" stroke-width="1.6"/><path d="M19 12 22 15 19 18" fill="none" stroke="#1f2a22" stroke-width="1.5"/>',
+};
+
+function toolCursor(tool: Tool): string {
+  if (tool === "select") return "default";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30" viewBox="0 0 30 30">${CURSOR_CROSS}${CURSOR_GLYPHS[tool]}</svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 4 4, crosshair`;
+}
 
 const fmt = (mm: number) => String(Math.round(mm * 10) / 10);
 const vec = (a: Vec3) => new THREE.Vector3(a[0], a[1], a[2]);
@@ -304,6 +339,7 @@ export class DrawEngine {
     this.resize();
     this.setView("iso");
     this.rebuild();
+    this.applyCursor();
     this.emit();
     const loop = () => {
       this.frame = requestAnimationFrame(loop);
@@ -333,12 +369,13 @@ export class DrawEngine {
     this.cancel();
     this.tool = tool;
     this.copyMode = false;
-    this.arcMode = false;
+    this.arcMode = tool === "arc"; // the "Cung" tool is just "line" with every segment an arc
     this.redoWith = null;
     this.entityPick = null;
     this.clickCount = 0;
     this.lockedPlaneAxis = null;
     this.contextMenuState = null;
+    this.applyCursor();
     this.drawOverlay();
     this.emit();
   }
@@ -490,13 +527,6 @@ export class DrawEngine {
     );
   }
 
-  toggleArc() {
-    this.arcMode = !this.arcMode;
-    if (this.action?.kind === "line") this.action.arcEnd = null;
-    if (this.action) this.hover();
-    else this.emit();
-  }
-
   toggleCopy() {
     this.copyMode = !this.copyMode;
     if (this.action) this.hover();
@@ -566,6 +596,14 @@ export class DrawEngine {
     return this.groups.find((g) => g.memberIds.includes(solidId));
   }
 
+  // The one group (if any) whose full member set is exactly the current
+  // selection — used both to label the side panel ("Nhóm: ...") and to draw
+  // the group's own bounding box (see drawOverlay).
+  private fullGroupSelected(): SolidGroup | undefined {
+    const ids = [...this.selection];
+    return this.groups.find((g) => g.memberIds.length === ids.length && g.memberIds.every((id) => this.selection.has(id)));
+  }
+
   private saveGroups() {
     try {
       localStorage.setItem(GROUPS_KEY, JSON.stringify(this.groups));
@@ -590,6 +628,7 @@ export class DrawEngine {
     this.groups = [...this.groups.filter((g) => !involved.includes(g)), group];
     this.saveGroups();
     this.selection = new Set(merged);
+    this.drawOverlay();
     this.emit();
   }
 
@@ -600,6 +639,7 @@ export class DrawEngine {
     if (!this.groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) return;
     this.groups = this.groups.filter((g) => !g.memberIds.some((id) => ids.includes(id)));
     this.saveGroups();
+    this.drawOverlay();
     this.emit();
   }
 
@@ -641,7 +681,7 @@ export class DrawEngine {
   private emit() {
     const [measureLabel, measure] = this.measureText();
     const ids = [...this.selection];
-    const fullGroup = this.groups.find((g) => g.memberIds.length === ids.length && g.memberIds.every((id) => this.selection.has(id)));
+    const fullGroup = this.fullGroupSelected();
     this.onChange({
       solids: this.solids,
       selection: ids,
@@ -691,15 +731,18 @@ export class DrawEngine {
       case "polygon":
         return a
           ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cạnh,bán kính”, vd 8,150).`
-          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải, hoặc gõ trước khi chốt). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (gõ “số cạnh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "star":
         return a
           ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cánh,bán kính”, vd 8,150).`
-          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải, hoặc gõ trước khi chốt). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (gõ “số cánh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "line":
         if (!a) return `Bấm điểm đầu của đường viền. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+        return "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.";
+      case "arc":
+        if (!a) return `Bấm điểm đầu của đường cung. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
         if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
-        return `${this.arcMode ? "Đang vẽ CUNG: bấm điểm cuối của cung." : "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter."} A = đổi thẳng/cung. Bấm lại điểm đầu (hoặc Enter) để khép hình.`;
+        return "Bấm điểm cuối của cung tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.";
       case "push":
         return a
           ? `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`
@@ -909,7 +952,7 @@ export class DrawEngine {
       }
     }
     const ids = [...this.selection];
-    const fullGroup = this.groups.find((g) => g.memberIds.length === ids.length && g.memberIds.every((id) => this.selection.has(id)));
+    const fullGroup = this.fullGroupSelected();
     const target: ContextMenuState["target"] = this.entityPick ? "entity" : fullGroup ? "group" : ids.length ? "whole" : "empty";
     this.contextMenuState = {
       x: this.pointer.x,
@@ -1185,7 +1228,7 @@ export class DrawEngine {
       if (hit) this.commit(this.solids.filter((s) => s.id !== hit.solid.id));
       return;
     }
-    if (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line") {
+    if (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line" || this.tool === "arc") {
       const start = this.startPoint();
       if (!start) return;
       const { plane, point } = start;
@@ -1645,7 +1688,7 @@ export class DrawEngine {
       !mod &&
       !this.action &&
       e.key.startsWith("Arrow") &&
-      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line")
+      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line" || this.tool === "arc")
     ) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
@@ -1687,8 +1730,6 @@ export class DrawEngine {
         return this.rotateSelected(2);
       case "viewIso":
         return this.setView("iso");
-      case "toggleArc":
-        if (this.tool === "line") return this.toggleArc();
     }
   };
 
@@ -1857,6 +1898,28 @@ export class DrawEngine {
     this.overlay.add(point);
   }
 
+  // A world-axis-aligned wireframe box (12 edges) — used for a selected
+  // group/component's bounding box.
+  private drawBoundingBox(box: Box, color: number) {
+    const { min, max } = box;
+    const corners: Vec3[] = [
+      [min[0], min[1], min[2]],
+      [max[0], min[1], min[2]],
+      [max[0], max[1], min[2]],
+      [min[0], max[1], min[2]],
+      [min[0], min[1], max[2]],
+      [max[0], min[1], max[2]],
+      [max[0], max[1], max[2]],
+      [min[0], max[1], max[2]],
+    ];
+    const edges: [number, number][] = [
+      [0, 1], [1, 2], [2, 3], [3, 0],
+      [4, 5], [5, 6], [6, 7], [7, 4],
+      [0, 4], [1, 5], [2, 6], [3, 7],
+    ];
+    for (const [a, b] of edges) this.overlay.add(this.makeLine([corners[a], corners[b]], color, true));
+  }
+
   // SketchUp-style rotate "protractor": a ring in the rotation plane, coloured
   // by axis when the plane lines up with a world axis (red/green/blue — same
   // convention as the axis lines), plus a filled pie-slice showing the angle
@@ -1873,9 +1936,27 @@ export class DrawEngine {
     const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 + 30 : 0, 80);
     const ring = circlePoints([0, 0], radius, 72).map((p) => fromPlane(plane, p));
     this.overlay.add(this.makeLine([...ring, ring[0]], color, true));
-    const rad = (angleDeg * Math.PI) / 180;
+    // Graduation ticks every 15°, longer ones every 90° — so it reads as an
+    // actual protractor/measuring dial, not a plain circle.
+    for (let deg = 0; deg < 360; deg += 15) {
+      const t = (deg * Math.PI) / 180;
+      const long = deg % 90 === 0;
+      const inner = radius - (long ? 10 : 5);
+      const outer = radius + (long ? 4 : 1);
+      this.overlay.add(
+        this.makeLine(
+          [fromPlane(plane, [inner * Math.cos(t), inner * Math.sin(t)]), fromPlane(plane, [outer * Math.cos(t), outer * Math.sin(t)])],
+          color,
+          true,
+        ),
+      );
+    }
     this.overlay.add(this.makeLine([centre, fromPlane(plane, [radius, 0])], color, true));
-    this.overlay.add(this.makeLine([centre, fromPlane(plane, [radius * Math.cos(rad), radius * Math.sin(rad)])], color, true));
+    if (Math.abs(angleDeg) < 0.4) return; // nothing swept yet — ring + 0° mark only
+    const rad = (angleDeg * Math.PI) / 180;
+    const tip = fromPlane(plane, [radius * Math.cos(rad), radius * Math.sin(rad)]);
+    this.overlay.add(this.makeLine([centre, tip], color, true));
+    this.dotAt(tip, color);
     const segments = Math.max(4, Math.round(Math.abs(angleDeg) / 6));
     const positions: number[] = [];
     for (let i = 0; i < segments; i++) {
@@ -1887,7 +1968,6 @@ export class DrawEngine {
         ...fromPlane(plane, [radius * Math.cos(t1), radius * Math.sin(t1)]),
       );
     }
-    if (!positions.length) return;
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     // depthTest: false — the wedge sits exactly on the rotation plane, often
@@ -1952,6 +2032,18 @@ export class DrawEngine {
       for (const s of rotateSolidsByAngle(chosen, a.centre, a.plane.n, a.angle)) this.overlay.add(...this.solidObjects(s, true));
       this.drawProtractor(a.plane, a.centre, a.angle, chosen);
     }
+    // Rotate tool, before the centre is even clicked: shows the protractor
+    // already following the cursor (over the hovered face's normal, or
+    // upright on the ground), so it's clear where/how a rotate would anchor —
+    // SketchUp shows this same preview as soon as the tool is picked.
+    if (!a && this.tool === "rotate" && this.pointer.inside) {
+      const hit = this.pickFace();
+      const anchor = this.findSnap()?.p ?? hit?.point ?? this.rayOnPlane([0, 0, 0], [0, 0, 1]);
+      if (anchor) {
+        const axis = hit ? faceNormal(hit.solid, hit.face) : ([0, 0, 1] as Vec3);
+        this.drawProtractor(planeFrom(anchor, axis), anchor, 0, this.chosen());
+      }
+    }
     if (a?.kind === "scale") {
       this.rebuild();
       const chosen = this.solids.filter((s) => a.ids.includes(s.id));
@@ -1988,7 +2080,7 @@ export class DrawEngine {
       !a &&
       this.lockedPlaneAxis !== null &&
       this.pointer.inside &&
-      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line")
+      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line" || this.tool === "arc")
     ) {
       const start = this.startPoint();
       if (start) {
@@ -1998,6 +2090,14 @@ export class DrawEngine {
         this.dotAt(start.point, color);
       }
     }
+    // A fully-selected group/component: one blue bounding box around all its
+    // members, SketchUp-style — on top of whatever per-solid highlighting
+    // rebuild() already applied. Skipped mid-drag (an active move/rotate/
+    // scale already shows its own live preview).
+    if (!a && this.fullGroupSelected()) {
+      const box = boundsOf(this.chosen());
+      if (box) this.drawBoundingBox(box, COLORS.entity);
+    }
     if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
     if (this.entityPick) {
       const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
@@ -2006,12 +2106,51 @@ export class DrawEngine {
         this.overlay.add(this.makeLine([this.entityPick.a, this.entityPick.b], COLORS.entity, true));
         this.dotAt(this.entityPick.a, COLORS.entity);
         this.dotAt(this.entityPick.b, COLORS.entity);
-        if (this.entityPick.withFaces) for (const f of this.entityPick.faces) this.highlight(solid, f, COLORS.entity, 0.5);
+        if (this.entityPick.withFaces) for (const f of this.entityPick.faces) this.stippleFace(solid, f, COLORS.entity);
       } else {
-        this.highlight(solid, this.entityPick.face, COLORS.entity, 0.6);
+        this.stippleFace(solid, this.entityPick.face, COLORS.entity);
         if (this.entityPick.withBorder) for (const e of edgesOfFace(solid, this.entityPick.face)) this.overlay.add(this.makeLine([e.a, e.b], COLORS.entity, true));
       }
     }
+  }
+
+  // SketchUp's own look for a selected face: a sparse grid of dots across it
+  // (a "stipple"), instead of a solid highlight fill — reused for both a
+  // direct face pick and an edge pick's "+ mặt liền kề" expansion.
+  private stippleFace(solid: Solid, face: FaceId, color: number) {
+    const SPACING = 16; // mm between dots
+    const pts: Vec3[] = [];
+    if (face === "top" || face === "bottom") {
+      const h = face === "top" ? solid.height : 0;
+      const xs = solid.pts.map((p) => p[0]);
+      const ys = solid.pts.map((p) => p[1]);
+      const [x0, x1] = [Math.min(...xs), Math.max(...xs)];
+      const [y0, y1] = [Math.min(...ys), Math.max(...ys)];
+      for (let x = x0 + SPACING / 2; x < x1; x += SPACING) {
+        for (let y = y0 + SPACING / 2; y < y1; y += SPACING) {
+          if (pointInPolygon([x, y], solid.pts)) pts.push(fromPlane(solid, [x, y], h));
+        }
+      }
+    } else {
+      const i = face;
+      const j = (face + 1) % solid.pts.length;
+      const [ax, ay] = solid.pts[i];
+      const [bx, by] = solid.pts[j];
+      const len = Math.hypot(bx - ax, by - ay);
+      for (let s = SPACING / 2; s < len; s += SPACING) {
+        for (let h = SPACING / 2; h < solid.height; h += SPACING) {
+          const t = s / len;
+          pts.push(fromPlane(solid, [ax + (bx - ax) * t, ay + (by - ay) * t], h));
+        }
+      }
+    }
+    if (!pts.length) return;
+    const points = new THREE.Points(
+      new THREE.BufferGeometry().setFromPoints(pts.map(vec)),
+      new THREE.PointsMaterial({ color, size: 3 * window.devicePixelRatio, sizeAttenuation: false, depthTest: false }),
+    );
+    points.renderOrder = 8;
+    this.overlay.add(points);
   }
 
   private highlight(solid: Solid, face: FaceId, color = COLORS.pick, opacity = 0.3) {
@@ -2043,5 +2182,9 @@ export class DrawEngine {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+  }
+
+  private applyCursor() {
+    this.renderer.domElement.style.cursor = toolCursor(this.tool);
   }
 }

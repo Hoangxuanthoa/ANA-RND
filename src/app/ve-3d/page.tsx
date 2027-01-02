@@ -50,28 +50,6 @@ function NumberBox({ label, value, onCommit }: { label: string; value: number; o
   );
 }
 
-// Compact inline stepper for the toolbar (segments/sides/points) — commits
-// on blur or Enter, like NumberBox, but laid out for a single toolbar row.
-function InlineCount({ label, value, onCommit }: { label: string; value: number; onCommit: (v: number) => void }) {
-  return (
-    <label className="flex items-center gap-1.5 text-[12px] font-semibold text-text-muted">
-      {label}
-      <input
-        key={value}
-        type="number"
-        step={1}
-        defaultValue={value}
-        onBlur={(e) => {
-          const next = Number(e.target.value);
-          if (e.target.value !== "" && Number.isFinite(next) && next !== value) onCommit(next);
-        }}
-        onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-        className="h-8 w-14 rounded-lg border border-line px-2 text-right text-[13px] text-text focus:border-accent focus:outline-none"
-      />
-    </label>
-  );
-}
-
 const AXES = ["X", "Y", "Z"];
 const worldAxis = (dir: Vec3) => dir.findIndex((x) => Math.abs(x) > 0.999);
 
@@ -397,31 +375,6 @@ function MenuBar({
   );
 }
 
-// A thin second row for options specific to the active tool (segment/side
-// count, arc toggle, copy toggle) — only rendered when one actually applies,
-// so it doesn't eat vertical space otherwise.
-function ContextBar({ state, engine }: { state: EngineState | null; engine: DrawEngine | null }) {
-  if (!state) return null;
-  const { tool } = state;
-  if (tool !== "circle" && tool !== "polygon" && tool !== "star" && tool !== "line" && tool !== "move") return null;
-  return (
-    <div className="flex items-center gap-1.5 border-b border-line bg-surface px-3 py-1.5">
-      {tool === "circle" && <InlineCount label="Số đoạn" value={state.circleSegments} onCommit={(v) => engine?.setCircleSegments(v)} />}
-      {tool === "polygon" && <InlineCount label="Số cạnh" value={state.polygonSides} onCommit={(v) => engine?.setPolygonSides(v)} />}
-      {tool === "star" && <InlineCount label="Số cánh" value={state.starPoints} onCommit={(v) => engine?.setStarPoints(v)} />}
-      {tool === "line" && (
-        <ToolButton active={state.arc} onClick={() => engine?.toggleArc()}>
-          Vẽ cung <span className="text-[10.5px] font-medium text-text-faint">{describeBinding(state.shortcuts.toggleArc)}</span>
-        </ToolButton>
-      )}
-      {tool === "move" && (
-        <ToolButton active={state.copy} onClick={() => engine?.toggleCopy()}>
-          Sao chép <span className="text-[10.5px] font-medium text-text-faint">Ctrl</span>
-        </ToolButton>
-      )}
-    </div>
-  );
-}
 
 // SketchUp-style right-click menu — which commands show depends on what's
 // currently picked (engine.contextMenu.target, set in handleContextMenu):
@@ -525,7 +478,6 @@ export default function DrawPage() {
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenToolVisibility={() => setShowToolVisibility(true)}
       />
-      <ContextBar state={state} engine={engine} />
       {showShortcuts && state && engine && (
         <ShortcutSettings shortcuts={state.shortcuts} onApply={(map) => engine.setShortcuts(map)} onClose={() => setShowShortcuts(false)} />
       )}

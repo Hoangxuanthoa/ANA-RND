@@ -24,6 +24,7 @@ export type ActionId =
   | "tool:polygon"
   | "tool:star"
   | "tool:line"
+  | "tool:arc"
   | "tool:push"
   | "tool:move"
   | "tool:rotate"
@@ -36,8 +37,7 @@ export type ActionId =
   | "selectAll"
   | "delete"
   | "rotateZ90"
-  | "viewIso"
-  | "toggleArc";
+  | "viewIso";
 
 export interface KeyBinding {
   key: string; // e.KeyboardEvent.key, lower-cased (except " " for Space)
@@ -56,6 +56,7 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   "tool:polygon": "Công cụ: Đa giác",
   "tool:star": "Công cụ: Ngôi sao",
   "tool:line": "Công cụ: Đường viền",
+  "tool:arc": "Công cụ: Cung tròn",
   "tool:push": "Công cụ: Đẩy / kéo",
   "tool:move": "Công cụ: Di chuyển",
   "tool:rotate": "Công cụ: Xoay (tự do)",
@@ -69,7 +70,6 @@ export const ACTION_LABELS: Record<ActionId, string> = {
   delete: "Xoá",
   rotateZ90: "Xoay 90° quanh trục đứng",
   viewIso: "Góc nhìn Iso",
-  toggleArc: "Đổi thẳng / cung (khi vẽ Đường viền)",
 };
 
 // Order shown in the settings panel.
@@ -84,6 +84,7 @@ export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
       "tool:polygon",
       "tool:star",
       "tool:line",
+      "tool:arc",
       "tool:push",
       "tool:move",
       "tool:rotate",
@@ -93,7 +94,7 @@ export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
       "tool:followme",
     ],
   },
-  { title: "Thao tác", actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso", "toggleArc"] },
+  { title: "Thao tác", actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso"] },
 ];
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
@@ -104,6 +105,7 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   "tool:polygon": { key: "g" },
   "tool:star": { key: "s" },
   "tool:line": { key: "l" },
+  "tool:arc": { key: "a" },
   "tool:push": { key: "p" },
   "tool:move": { key: "m" },
   "tool:rotate": { key: "o" },
@@ -117,7 +119,6 @@ export const DEFAULT_SHORTCUTS: ShortcutMap = {
   delete: { key: "delete" },
   rotateZ90: { key: "q" },
   viewIso: { key: "z", shift: true },
-  toggleArc: { key: "a" },
 };
 
 const STORAGE_KEY = "ana-ve3d-shortcuts-v1";
