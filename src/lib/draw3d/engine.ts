@@ -11,11 +11,10 @@ import {
   canPush,
   circlePoints,
   clean,
+  cross,
   dot,
   edgeRefs,
   edgesOfFace,
-  entityCentre,
-  entityPointIndices,
   faceNormal,
   fromPlane,
   length,
@@ -29,9 +28,7 @@ import {
   mirrorAcrossAxis,
   offsetOutline,
   rotate90,
-  rotateEntityPoints,
   rotateSolidsByAngle,
-  scaleEntityPoints,
   scaleSolids,
   selfIntersects,
   signedArea,
@@ -54,7 +51,7 @@ import {
   type Vec3,
 } from "./model";
 import { loadLang, saveLang, type Lang } from "./i18n";
-import { applyMeshMove, buildMeshDoc, entityFreeformIndices, globalMeshIndices, type MeshDoc } from "./mesh";
+import { applyMeshMove, applyMeshRotate, applyMeshScale, buildMeshDoc, entityFreeformIndices, globalMeshIndices, type MeshDoc } from "./mesh";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
 export type Tool =
@@ -147,28 +144,30 @@ type Action =
   | { kind: "line"; plane: Plane; pts: Vec2[]; soft: number[]; arcEnd: Vec2 | null }
   | { kind: "push"; id: string; face: FaceId; from: Vec3; normal: Vec3; d: number; downY: number }
   | { kind: "move"; base: Vec3; to: Vec3; ids: string[]; axis: 0 | 1 | 2 | null }
-  | { kind: "rotate"; plane: Plane; centre: Vec3; angle: number; ids: string[] }
+  // `armed`: SketchUp's own 2-stage Rotate gesture — click 1 sets `centre`
+  // (armed starts false); moving the mouse before a 2nd click only aims a
+  // reference line (see clickRotate()/drawOverlay()), nothing rotates yet;
+  // the 2nd click "arms" it (re-bases `plane`'s own u axis to that aimed
+  // direction, angle resets to 0) — only THEN does moving the mouse further
+  // actually rotate anything, a 3rd click commits. Typing a number + Enter
+  // still commits immediately regardless of stage (enter() bypasses this).
+  | { kind: "rotate"; plane: Plane; centre: Vec3; angle: number; armed: boolean; ids: string[] }
   | { kind: "scale"; centre: Vec3; d0: number; factor: number; ids: string[] }
   | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
   | { kind: "tape"; from: Vec3; to: Vec3 }
-  // Rotate/Scale applied to just one picked face/edge's own points instead
-  // of the whole solid — see entityPointIndices() in model.ts for what that
-  // can and can't represent. `plane` is the solid's own (u,v,n) frame,
-  // reused so cursor movement projects into the same local 2D space
-  // `indices` live in. Move used to have its own plane-locked `moveEntity`
-  // variant here too, but it's been replaced by the free-3D `meshMove`
-  // below for EVERY entity pick, not just while "Xem > Lưới" is on — see
-  // begin()'s "move" branch.
-  | { kind: "rotateEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; angle: number }
-  | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number }
-  // Lát cắt 5, Bước 3: real, free 3D move of a mesh vertex/edge/face —
-  // either a normal Select-tool pick (entityFreeformIndices) or whatever
-  // "Xem > Lưới" is hovering (pickMeshEntity) — `vertexIndices` are MeshDoc
-  // vertex indices, `solidIds` the solids they came from (precomputed once
-  // at begin(), just to know which originals to hide while dragging — see
-  // rebuild()). Moves freely in world space, same 3-axis arrow-key lock as
-  // whole-solid `move`.
-  | { kind: "meshMove"; solidIds: string[]; vertexIndices: number[]; base: Vec3; to: Vec3; axis: 0 | 1 | 2 | null };
+  // Lát cắt 5, Bước 3: real, free 3D move/rotate/scale of a mesh vertex/
+  // edge/face — either a normal Select-tool pick (entityFreeformIndices) or
+  // whatever "Xem > Lưới" is hovering (pickMeshEntity) — `vertexIndices` are
+  // MeshDoc vertex indices, `solidIds` the solids they came from
+  // (precomputed once at begin(), just to know which originals to hide
+  // while dragging — see rebuild()). These replaced the old plane-locked
+  // moveEntity/rotateEntity/scaleEntity, which only worked within the
+  // picked solid's own footprint plane — these move/rotate/scale freely in
+  // world space instead, same axis handling as the whole-solid versions
+  // above (meshRotate shares `rotate`'s 2-stage armed gesture too).
+  | { kind: "meshMove"; solidIds: string[]; vertexIndices: number[]; base: Vec3; to: Vec3; axis: 0 | 1 | 2 | null }
+  | { kind: "meshRotate"; solidIds: string[]; vertexIndices: number[]; plane: Plane; centre: Vec3; angle: number; armed: boolean }
+  | { kind: "meshScale"; solidIds: string[]; vertexIndices: number[]; centre: Vec3; d0: number; factor: number };
 
 // A single face or edge picked out on its own — SketchUp's own click scheme
 // for ungrouped geometry: 1 click = just that face/edge, 2 clicks = it plus
@@ -176,7 +175,8 @@ type Action =
 // faces), 3 clicks = the whole connected solid (handled separately, via
 // `selection`, since that's also what Move/Rotate/Scale/etc. already act
 // on). Switching to Move/Rotate/Scale while one is picked edits just that
-// face/edge — see entityPointIndices() in model.ts for what that covers.
+// face/edge, free in 3D — see entityFreeformIndices() in mesh.ts for what
+// that covers.
 export type EntityPick =
   | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
   | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[]; key: string };
@@ -944,22 +944,11 @@ export class DrawEngine {
                   this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`,
                   this.entityPick.face === "top" ? "the top face" : this.entityPick.face === "bottom" ? "the bottom face" : `side face #${(this.entityPick.face as number) + 1}`,
                 ) + (this.entityPick.withBorder ? this.tr(" + viền ngoài", " + outer border") : "");
-          const pick = this.entityPick;
-          // Move is unconditionally free in 3D now (meshMove) — only
-          // Rotate/Scale still keep the older, footprint-plane-only limit
-          // (they haven't been ported to the mesh yet).
-          const limit =
-            pick.kind === "face" && (pick.face === "top" || pick.face === "bottom")
-              ? this.tr("Xoay/Phóng to vẫn áp dụng cho cả khối", "Rotate/Scale still act on the whole block")
-              : pick.kind === "edge" && pick.curve
-                ? this.tr("Xoay/Phóng to không áp dụng cho đường tròn", "Rotate/Scale don't apply to a circle")
-                : this.tr(
-                    "Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối",
-                    "Rotate/Scale will edit just it, only within the block's own base plane",
-                  );
+          // Move/Rotate/Scale are all free in 3D now (meshMove/meshRotate/
+          // meshScale) — no more footprint-plane limit to mention here.
           return this.tr(
-            `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Di chuyển giờ tự do trong không gian 3D (mặt/cạnh liên quan biến dạng theo); ${limit}. Bấm 3 lần liên tiếp để chọn cả khối.`,
-            `Picked ${what} of “${solid?.name ?? "?"}” on its own. Move is now free in 3D space (neighbouring faces/edges deform with it); ${limit}. Click 3 times in a row to select the whole block.`,
+            `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to để sửa thật riêng nó (mặt/cạnh liên quan biến dạng theo, giống SketchUp). Bấm 3 lần liên tiếp để chọn cả khối.`,
+            `Picked ${what} of “${solid?.name ?? "?"}” on its own. Switch to Move/Rotate/Scale to really edit just it (neighbouring faces/edges deform with it, like SketchUp). Click 3 times in a row to select the whole block.`,
           );
         }
         return this.tr(
@@ -1059,31 +1048,36 @@ export class DrawEngine {
               `Click a grab point (vertex, midpoint…). Ctrl = ${this.copyMode ? "COPYING" : "copy"}. After copying, type x3 + Enter to make 3 copies.`,
             );
       case "rotate":
-        if (a?.kind === "rotateEntity")
+        if (a?.kind === "rotate" || a?.kind === "meshRotate") {
+          if (!a.armed)
+            return this.tr(
+              "Di chuột để ngắm hướng 0°, bấm để khoá hướng đó lại.",
+              "Move the mouse to aim the 0° direction, click to lock it in.",
+            );
           return this.tr(
-            "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter — chỉ mặt/cạnh đã chọn riêng xoay quanh tâm của nó.",
-            "Drag to adjust the angle, click to confirm, or type the degrees then Enter — only the picked face/edge rotates, around its own centre.",
+            `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`,
+            `Drag to adjust the angle (the protractor is tinted by the rotation axis), click to confirm, or type the degrees then Enter.`,
           );
+        }
         if (this.entityPick)
           return this.tr(
-            "Bấm để xoay riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).",
-            "Click to rotate just the picked face/edge around its own centre (only applies to a side face or edge).",
+            `Bấm tâm xoay để xoay riêng mặt/cạnh đã chọn — tự do theo mọi trục. Mũi tên ←/→/↑ khoá trục xoay (đang: ${this.planeLockLabel()}).`,
+            `Click the rotation centre to rotate just the picked face/edge — free around any axis. Arrow keys ←/→/↑ lock the rotation axis (now: ${this.planeLockLabel()}).`,
           );
-        if (!a) return this.tr("Bấm tâm xoay (trên sàn hoặc trên một mặt).", "Click the rotation centre (on the ground or a face).");
         return this.tr(
-          `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`,
-          `Drag to adjust the angle (the protractor is tinted by the rotation axis), click to confirm, or type the degrees then Enter.`,
+          `Bấm tâm xoay (trên sàn hoặc trên một mặt). Mũi tên ←/→/↑ khoá trục xoay (đang: ${this.planeLockLabel()}).`,
+          `Click the rotation centre (on the ground or a face). Arrow keys ←/→/↑ lock the rotation axis (now: ${this.planeLockLabel()}).`,
         );
       case "scale":
-        if (a?.kind === "scaleEntity")
+        if (a?.kind === "meshScale")
           return this.tr(
             "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter — chỉ mặt/cạnh đã chọn riêng đổi cỡ quanh tâm của nó.",
             "Drag out/in to change the scale, click to confirm, or type a factor (e.g. 1.5) then Enter — only the picked face/edge resizes, around its own centre.",
           );
         if (this.entityPick)
           return this.tr(
-            "Bấm để phóng to/thu nhỏ riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).",
-            "Click to scale just the picked face/edge around its own centre (only applies to a side face or edge).",
+            "Bấm để phóng to/thu nhỏ riêng mặt/cạnh đã chọn quanh tâm của nó, tự do.",
+            "Click to scale just the picked face/edge around its own centre, free in 3D.",
           );
         return a
           ? this.tr(
@@ -1156,9 +1150,9 @@ export class DrawEngine {
     if (a.kind === "scale") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     if (a.kind === "offset") return [this.tr("Khoảng offset (mm)", "Offset distance (mm)"), fmt(a.distance)];
     if (a.kind === "tape") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.from)))];
-    if (a.kind === "rotateEntity") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
-    if (a.kind === "scaleEntity") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     if (a.kind === "meshMove") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.base)))];
+    if (a.kind === "meshRotate") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
+    if (a.kind === "meshScale") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
     return [this.tr("Chiều dài đoạn (mm)", "Segment length (mm)"), to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
   }
@@ -1187,19 +1181,36 @@ export class DrawEngine {
     return { solid, face: (hit.object.userData.faces as FaceId[])[hit.faceIndex], point: arr(hit.point) };
   }
 
-  // The solid + outline-point indices behind the CURRENT entityPick, if
-  // there is one and it's something entityPointIndices() can actually
-  // represent (not a top/bottom cap, not a circle/sweep/open path — see its
-  // own comment in model.ts). Move/Rotate/Scale check this first so picking
-  // a face/edge with Chọn, then switching tool, edits just that entity.
-  private pickedEntityIndices(): { solid: Solid; indices: number[] } | null {
+  // The solid + its own seedFreeform-layout local indices behind the
+  // CURRENT entityPick, if there is one and it's something
+  // entityFreeformIndices() can actually represent (not a sweep/open path —
+  // see its own comment in mesh.ts). Move/Rotate/Scale check this first so
+  // picking a face/edge with Chọn, then switching tool, edits just that
+  // entity, free in 3D.
+  private entityFreeformTarget(): { solid: Solid; local: number[] } | null {
     if (!this.entityPick) return null;
     const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
     if (!solid) return null;
     const target =
-      this.entityPick.kind === "face" ? { kind: "face" as const, face: this.entityPick.face } : { kind: "edge" as const, a: this.entityPick.a, b: this.entityPick.b };
-    const indices = entityPointIndices(solid, target);
-    return indices ? { solid, indices } : null;
+      this.entityPick.kind === "face"
+        ? { kind: "face" as const, face: this.entityPick.face }
+        : { kind: "edge" as const, a: this.entityPick.a, b: this.entityPick.b, curve: this.entityPick.curve };
+    const local = entityFreeformIndices(solid, target);
+    return local ? { solid, local } : null;
+  }
+
+  // Rotate's axis, shared by begin() and the pre-centre protractor preview:
+  // a locked world axis (arrow keys, same idea as lockedPlaneAxis for draw
+  // tools) wins if set; else the hovered face's normal (clicking a side
+  // wall rotates "standing up"); else vertical, like SketchUp's default
+  // on-the-ground rotate.
+  private rotateAxis(hit: { solid: Solid; face: FaceId } | null): Vec3 {
+    if (this.lockedPlaneAxis !== null) {
+      const axis: Vec3 = [0, 0, 0];
+      axis[this.lockedPlaneAxis] = 1;
+      return axis;
+    }
+    return hit ? faceNormal(hit.solid, hit.face) : [0, 0, 1];
   }
 
   private visible(p: Vec3): boolean {
@@ -1756,7 +1767,30 @@ export class DrawEngine {
     const a = this.action;
     if (!a) return this.begin();
     if (a.kind === "line") return this.clickLine(a);
+    if (a.kind === "rotate" || a.kind === "meshRotate") return this.clickRotate(a);
     this.hover();
+    this.finish();
+  }
+
+  // SketchUp's 2-stage Rotate gesture (see Action's "armed" comment): the
+  // FIRST click after the centre just aims a reference line — re-bases the
+  // protractor's own 0° mark to point at it (angle resets to 0, nothing has
+  // rotated yet) — instead of committing. Only the NEXT click actually
+  // finishes the rotation, same as every other tool's 2-click gesture.
+  private clickRotate(a: Extract<Action, { kind: "rotate" } | { kind: "meshRotate" }>) {
+    this.hover();
+    if (!a.armed) {
+      const found = this.pointOnPlane(a.plane);
+      if (!found || Math.hypot(found.q[0], found.q[1]) < 0.5) return; // too close to centre to aim a direction — ignore, stay in stage 1
+      const worldPoint = fromPlane(a.plane, found.q);
+      const u = unit(sub(worldPoint, a.centre));
+      a.plane = { origin: a.centre, u, v: cross(a.plane.n, u), n: a.plane.n };
+      a.angle = 0;
+      a.armed = true;
+      this.hover();
+      this.emit();
+      return;
+    }
     this.finish();
   }
 
@@ -1800,20 +1834,13 @@ export class DrawEngine {
       // moving straight along the normal). A deliberate Chọn pick (entityPick)
       // takes priority over a bare mesh-preview hover below, which is just a
       // live "what's under the cursor" convenience when nothing is picked.
-      const entityTarget =
-        this.entityPick?.kind === "face"
-          ? { kind: "face" as const, face: this.entityPick.face }
-          : this.entityPick?.kind === "edge"
-            ? { kind: "edge" as const, a: this.entityPick.a, b: this.entityPick.b, curve: this.entityPick.curve }
-            : null;
-      const entitySolid = this.entityPick && this.solids.find((s) => s.id === this.entityPick!.solidId);
-      const localIndices = entitySolid && entityTarget && entityFreeformIndices(entitySolid, entityTarget);
-      if (entitySolid && localIndices) {
+      const entityTarget = this.entityFreeformTarget();
+      if (entityTarget) {
         const doc = this.meshDoc();
-        const vertexIndices = globalMeshIndices(doc, entitySolid.id, localIndices);
+        const vertexIndices = globalMeshIndices(doc, entityTarget.solid.id, entityTarget.local);
         const base = vertexIndices.length ? doc.vertices[vertexIndices[0]] : null;
         if (vertexIndices.length && base) {
-          this.action = { kind: "meshMove", solidIds: [entitySolid.id], vertexIndices, base, to: base, axis: null };
+          this.action = { kind: "meshMove", solidIds: [entityTarget.solid.id], vertexIndices, base, to: base, axis: null };
           this.rebuild();
           this.hover();
           this.emit();
@@ -1845,19 +1872,23 @@ export class DrawEngine {
       this.action = { kind: "move", base, to: base, ids: [...this.selection], axis: null };
       this.rebuild();
     } else if (this.tool === "rotate") {
-      // A single point (a post edge) has no span to rotate around its own
-      // centroid — that's just itself, so it would be a silent no-op. Falls
-      // back to the whole-solid rotate below instead, same as top/bottom.
-      const picked = this.pickedEntityIndices();
-      if (picked && picked.indices.length >= 2) {
-        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
-        const centreWorld = entityCentre(picked.solid, picked.indices);
-        const centre = toPlane(plane, centreWorld);
-        this.action = { kind: "rotateEntity", solidId: picked.solid.id, indices: picked.indices, plane, centre, angle: 0 };
-        this.rebuild();
-        this.hover();
-        this.emit();
-        return;
+      const entityTarget = this.entityFreeformTarget();
+      if (entityTarget) {
+        const doc = this.meshDoc();
+        const vertexIndices = globalMeshIndices(doc, entityTarget.solid.id, entityTarget.local);
+        if (vertexIndices.length) {
+          const pts = vertexIndices.map((vi) => doc.vertices[vi]);
+          const centre = mul(
+            pts.reduce((sum, p) => add(sum, p), [0, 0, 0] as Vec3),
+            1 / pts.length,
+          );
+          const axis = this.rotateAxis(this.pickFace());
+          this.action = { kind: "meshRotate", solidIds: [entityTarget.solid.id], vertexIndices, plane: planeFrom(centre, axis), centre, angle: 0, armed: false };
+          this.rebuild();
+          this.hover();
+          this.emit();
+          return;
+        }
       }
       const snap = this.findSnap();
       const hit = this.pickFace();
@@ -1866,29 +1897,29 @@ export class DrawEngine {
       if (!this.selection.size) return;
       const centre = snap?.p ?? hit?.point;
       if (!centre) return;
-      // Rotation axis: the clicked face's normal (clicking a side wall
-      // rotates "standing up"); open ground/no face hit = vertical, like
-      // SketchUp's default on-the-ground rotate.
-      const axis = hit ? faceNormal(hit.solid, hit.face) : ([0, 0, 1] as Vec3);
-      this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, ids: [...this.selection] };
+      const axis = this.rotateAxis(hit);
+      this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, armed: false, ids: [...this.selection] };
       this.rebuild();
     } else if (this.tool === "scale") {
-      // Same reasoning as Rotate above: scaling a single point around itself
-      // is a no-op, so a post edge falls back to the whole-solid scale.
-      const picked = this.pickedEntityIndices();
-      if (picked && picked.indices.length >= 2) {
-        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
-        const centreWorld = entityCentre(picked.solid, picked.indices);
-        const centre = toPlane(plane, centreWorld);
-        const from = this.findSnap()?.p ?? this.pickFace()?.point;
-        const fromLocal = from && toPlane(plane, from);
-        const d0 = fromLocal ? Math.hypot(fromLocal[0] - centre[0], fromLocal[1] - centre[1]) : 0;
-        if (d0 < 0.5) return;
-        this.action = { kind: "scaleEntity", solidId: picked.solid.id, indices: picked.indices, plane, centre, d0, factor: 1 };
-        this.rebuild();
-        this.hover();
-        this.emit();
-        return;
+      const entityTarget = this.entityFreeformTarget();
+      if (entityTarget) {
+        const doc = this.meshDoc();
+        const vertexIndices = globalMeshIndices(doc, entityTarget.solid.id, entityTarget.local);
+        if (vertexIndices.length) {
+          const pts = vertexIndices.map((vi) => doc.vertices[vi]);
+          const centre = mul(
+            pts.reduce((sum, p) => add(sum, p), [0, 0, 0] as Vec3),
+            1 / pts.length,
+          );
+          const from = this.findSnap()?.p ?? this.pickFace()?.point;
+          const d0 = from ? length(sub(from, centre)) : 0;
+          if (d0 < 0.5) return;
+          this.action = { kind: "meshScale", solidIds: [entityTarget.solid.id], vertexIndices, centre, d0, factor: 1 };
+          this.rebuild();
+          this.hover();
+          this.emit();
+          return;
+        }
       }
       const hit = this.pickFace();
       const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
@@ -2074,14 +2105,18 @@ export class DrawEngine {
       const from = fromPlane(a.plane, [0, 0]);
       const perPixel = vec(from).distanceTo(this.camera.position) / this.host.clientHeight / 1.4;
       a.distance = Math.round((a.downY - this.pointer.y) * perPixel);
-    } else if (a.kind === "rotateEntity") {
+    } else if (a.kind === "meshRotate") {
+      // Same plane-relative atan2 as whole-solid `rotate` above — `a.plane`'s
+      // own origin is already `a.centre` (see begin()/clickRotate()), so
+      // `found.q` comes back centre-relative with no extra subtraction.
       const found = this.pointOnPlane(a.plane);
-      if (found) a.angle = clean((Math.atan2(found.q[1] - a.centre[1], found.q[0] - a.centre[0]) * 180) / Math.PI);
+      if (found) a.angle = clean((Math.atan2(found.q[1], found.q[0]) * 180) / Math.PI);
       this.lastSnap = found?.snap ?? null;
-    } else if (a.kind === "scaleEntity") {
-      const found = this.pointOnPlane(a.plane);
-      if (found) a.factor = clean(Math.max(Math.hypot(found.q[0] - a.centre[0], found.q[1] - a.centre[1]) / a.d0, 0.02));
-      this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "meshScale") {
+      const snap = this.findSnap(new Set(a.solidIds));
+      const free = snap?.p ?? this.rayOnPlane(a.centre, [0, 0, 1]) ?? this.rayOnPlane(a.centre, arr(this.camera.getWorldDirection(new THREE.Vector3())));
+      if (free) a.factor = clean(Math.max(length(sub(free, a.centre)) / a.d0, 0.02));
+      this.lastSnap = snap;
     } else if (a.kind === "meshMove") {
       // Same free-3D-move logic as whole-solid `move` above, just skipping
       // the solids being edited (instead of whole-solid ids) when snapping.
@@ -2232,21 +2267,21 @@ export class DrawEngine {
           }
         }
       } else this.rebuild();
-    } else if (a.kind === "rotateEntity") {
+    } else if (a.kind === "meshRotate") {
       const angle = numbers.length ? numbers[0] : a.angle;
       if (Math.abs(angle) > 0.05) {
-        const rotated = this.solids.map((s) => (s.id === a.solidId ? rotateEntityPoints(s, a.indices, a.centre, angle) : s));
-        this.commit(this.syncComponentEdit(a.solidId, rotated, (sib) => rotateEntityPoints(sib, a.indices, a.centre, angle)));
+        // No syncComponentEdit (same reasoning as meshMove) — freeform
+        // vertices are absolute world coordinates.
+        this.commit(applyMeshRotate(this.meshDoc(), a.vertexIndices, a.centre, a.plane.n, angle, this.solids));
         this.allowRetype((t) => {
           this.action = a;
           this.finish(t);
         });
       } else this.rebuild();
-    } else if (a.kind === "scaleEntity") {
+    } else if (a.kind === "meshScale") {
       const factor = numbers.length ? numbers[0] : a.factor;
       if (Math.abs(factor - 1) > 0.01 && factor > 0.02) {
-        const scaled = this.solids.map((s) => (s.id === a.solidId ? scaleEntityPoints(s, a.indices, a.centre, factor) : s));
-        this.commit(this.syncComponentEdit(a.solidId, scaled, (sib) => scaleEntityPoints(sib, a.indices, a.centre, factor)));
+        this.commit(applyMeshScale(this.meshDoc(), a.vertexIndices, a.centre, factor, this.solids));
         this.allowRetype((t) => {
           this.action = a;
           this.finish(t);
@@ -2355,9 +2390,9 @@ export class DrawEngine {
       a?.kind === "move" ||
       a?.kind === "rotate" ||
       a?.kind === "scale" ||
-      a?.kind === "rotateEntity" ||
-      a?.kind === "scaleEntity" ||
-      a?.kind === "meshMove";
+      a?.kind === "meshMove" ||
+      a?.kind === "meshRotate" ||
+      a?.kind === "meshScale";
     this.action = null;
     this.typed = "";
     if (hidOriginals) this.rebuild();
@@ -2428,12 +2463,21 @@ export class DrawEngine {
     // Same arrow-key scheme, but before a draw tool's first click: locks the
     // plane a new shape starts on to a fixed world axis (see
     // lockedPlaneAxis/startPoint), so you can draw floating in space without
-    // an existing face to click on.
+    // an existing face to click on. Also reused by the Rotate tool, BEFORE
+    // its centre is clicked, to lock which axis it rotates around (see
+    // rotateAxis()) instead of always inferring it from whatever face is
+    // hovered — same field, same keys, just a different effect per tool.
     if (
       !mod &&
       !this.action &&
       e.key.startsWith("Arrow") &&
-      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line" || this.tool === "arc")
+      (this.tool === "rect" ||
+        this.tool === "circle" ||
+        this.tool === "polygon" ||
+        this.tool === "star" ||
+        this.tool === "line" ||
+        this.tool === "arc" ||
+        this.tool === "rotate")
     ) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
@@ -2700,11 +2744,9 @@ export class DrawEngine {
     const hidden =
       (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale"
         ? new Set(a.ids)
-        : a?.kind === "rotateEntity" || a?.kind === "scaleEntity"
-          ? new Set([a.solidId])
-          : a?.kind === "meshMove"
-            ? new Set(a.solidIds)
-            : null;
+        : a?.kind === "meshMove" || a?.kind === "meshRotate" || a?.kind === "meshScale"
+          ? new Set(a.solidIds)
+          : null;
     for (const s of this.solids) {
       if (s.hidden || hidden?.has(s.id)) continue;
       // Editing a Group/Component in place: everything outside it dims, so
@@ -2764,6 +2806,17 @@ export class DrawEngine {
   // convention as the axis lines), plus a filled pie-slice showing the angle
   // swept so far, so it's clear at a glance which axis a rotate is turning
   // around (or that it's a free-angle rotate on an arbitrary face).
+  // Stage 1 of Rotate's 2-click gesture (see Action's "armed" comment):
+  // just a plain line from centre to wherever the cursor is aiming the 0°
+  // reference direction — no ring, no ticks, no rotated preview, since
+  // nothing is actually being rotated yet.
+  private drawRotateAim(plane: Plane, centre: Vec3, angleDeg: number) {
+    const radius = 150;
+    const rad = (angleDeg * Math.PI) / 180;
+    const tip = fromPlane(plane, [radius * Math.cos(rad), radius * Math.sin(rad)]);
+    this.overlay.add(this.makeLine([centre, tip], COLORS.preview, true));
+  }
+
   private drawProtractor(plane: Plane, centre: Vec3, angleDeg: number, chosen: Solid[]) {
     const axisIndex = ([0, 1, 2] as const).find((i) => {
       const d: Vec3 = [0, 0, 0];
@@ -2917,9 +2970,15 @@ export class DrawEngine {
     }
     if (a?.kind === "rotate") {
       this.rebuild();
-      const chosen = this.solids.filter((s) => a.ids.includes(s.id));
-      for (const s of rotateSolidsByAngle(chosen, a.centre, a.plane.n, a.angle)) this.overlay.add(...this.solidObjects(s, true));
-      this.drawProtractor(a.plane, a.centre, a.angle, chosen);
+      if (!a.armed) {
+        // Stage 1 (see Action's "armed" comment): just aiming the 0°
+        // reference line — nothing has rotated yet.
+        this.drawRotateAim(a.plane, a.centre, a.angle);
+      } else {
+        const chosen = this.solids.filter((s) => a.ids.includes(s.id));
+        for (const s of rotateSolidsByAngle(chosen, a.centre, a.plane.n, a.angle)) this.overlay.add(...this.solidObjects(s, true));
+        this.drawProtractor(a.plane, a.centre, a.angle, chosen);
+      }
     }
     // Rotate tool, before the centre is even clicked: shows the protractor
     // already following the cursor (over the hovered face's normal, or
@@ -2928,10 +2987,7 @@ export class DrawEngine {
     if (!a && this.tool === "rotate" && this.pointer.inside) {
       const hit = this.pickFace();
       const anchor = this.findSnap()?.p ?? hit?.point ?? this.rayOnPlane([0, 0, 0], [0, 0, 1]);
-      if (anchor) {
-        const axis = hit ? faceNormal(hit.solid, hit.face) : ([0, 0, 1] as Vec3);
-        this.drawProtractor(planeFrom(anchor, axis), anchor, 0, this.chosen());
-      }
+      if (anchor) this.drawProtractor(planeFrom(anchor, this.rotateAxis(hit)), anchor, 0, this.chosen());
     }
     if (a?.kind === "scale") {
       this.rebuild();
@@ -2943,15 +2999,26 @@ export class DrawEngine {
       const pts = source && offsetOutline(source, a.distance);
       if (pts) loop(a.plane, pts, COLORS.pick);
     }
-    if (a?.kind === "rotateEntity") {
+    if (a?.kind === "meshRotate") {
       this.rebuild();
-      const solid = this.solids.find((s) => s.id === a.solidId);
-      if (solid) this.overlay.add(...this.solidObjects(rotateEntityPoints(solid, a.indices, a.centre, a.angle), true));
+      if (!a.armed) {
+        this.drawRotateAim(a.plane, a.centre, a.angle);
+      } else {
+        const rotated = applyMeshRotate(this.meshDoc(), a.vertexIndices, a.centre, a.plane.n, a.angle, this.solids);
+        for (const id of a.solidIds) {
+          const s = rotated.find((m) => m.id === id);
+          if (s) this.overlay.add(...this.solidObjects(s, true));
+        }
+        this.drawProtractor(a.plane, a.centre, a.angle, []);
+      }
     }
-    if (a?.kind === "scaleEntity") {
+    if (a?.kind === "meshScale") {
       this.rebuild();
-      const solid = this.solids.find((s) => s.id === a.solidId);
-      if (solid) this.overlay.add(...this.solidObjects(scaleEntityPoints(solid, a.indices, a.centre, a.factor), true));
+      const scaled = applyMeshScale(this.meshDoc(), a.vertexIndices, a.centre, a.factor, this.solids);
+      for (const id of a.solidIds) {
+        const s = scaled.find((m) => m.id === id);
+        if (s) this.overlay.add(...this.solidObjects(s, true));
+      }
     }
     if (a?.kind === "meshMove") {
       this.rebuild();

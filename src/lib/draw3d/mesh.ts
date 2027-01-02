@@ -9,7 +9,7 @@
 // in model.ts), losing the outline+height parameterization for just that
 // one solid, same one-way "detach" `detachFromFormula` already does for a
 // hand-edited circle/regular shape.
-import { add, detachFromFormula, type FaceId, type Solid, type Vec3, vertex } from "./model";
+import { add, detachFromFormula, mul, rotateAroundAxis, sub, type FaceId, type Solid, type Vec3, vertex } from "./model";
 
 export interface MeshFace {
   verts: number[]; // CCW loop of vertex indices, already in world space
@@ -104,10 +104,11 @@ export function buildMeshDoc(solids: Solid[]): MeshDoc {
 // Which of a solid's own seedFreeform-layout vertices a normal Select-tool
 // entity pick (face/edge, same shape as engine.ts's EntityPick) stands for
 // — lets picking a face/edge the usual way (no need to turn on "Xem >
-// Lưới") still drive a real, free 3D move through applyMeshMove. Move used
-// to have its own plane-locked path here (model.ts's old moveEntityPoints);
-// Rotate/Scale still use that approach (entityPointIndices), not yet
-// ported to the mesh.
+// Lưới") drive a real, free 3D move/rotate/scale through applyMeshMove/
+// applyMeshRotate/applyMeshScale. Move/Rotate/Scale used to have their own
+// plane-locked path here (model.ts's old moveEntityPoints/rotateEntityPoints/
+// scaleEntityPoints, all removed — entityFreeformIndices replaces their
+// entityPointIndices too).
 export function entityFreeformIndices(
   s: Solid,
   target: { kind: "face"; face: FaceId } | { kind: "edge"; a: Vec3; b: Vec3; curve?: Vec3[] },
@@ -167,13 +168,13 @@ export function globalMeshIndices(doc: MeshDoc, solidId: string, localIndices: n
   return result;
 }
 
-// Lát cắt 5, Bước 3: moves every merged vertex in `vertexIndices` by
-// `delta` (world space) — for each solid that contributes one of them,
-// seeds `freeform` first if it isn't there yet (detaching any circle/
-// regular formula, same as a manual outline edit already does), then
-// offsets just its own corresponding vertex/vertices. Solids with none of
-// the picked vertices come back unchanged.
-export function applyMeshMove(doc: MeshDoc, vertexIndices: number[], delta: Vec3, solids: Solid[]): Solid[] {
+// Shared by applyMeshMove/applyMeshRotate/applyMeshScale below: groups the
+// picked merged vertices by which solid(s) they came from, seeds `freeform`
+// for any that aren't yet (detaching any circle/regular formula, same as a
+// manual outline edit already does), then applies `transform` to just the
+// affected vertex/vertices of each. Solids with none of the picked vertices
+// come back unchanged.
+function applyMeshEdit(doc: MeshDoc, vertexIndices: number[], solids: Solid[], transform: (p: Vec3) => Vec3): Solid[] {
   const bySolid = new Map<string, Set<number>>();
   for (const vi of vertexIndices) {
     for (const src of doc.vertexSources[vi] ?? []) {
@@ -186,7 +187,26 @@ export function applyMeshMove(doc: MeshDoc, vertexIndices: number[], delta: Vec3
     const indices = bySolid.get(s.id);
     if (!indices) return s;
     const freeform = s.freeform ?? seedFreeform(s);
-    const vertices = freeform.vertices.map((p, i) => (indices.has(i) ? add(p, delta) : p));
+    const vertices = freeform.vertices.map((p, i) => (indices.has(i) ? transform(p) : p));
     return detachFromFormula({ ...s, freeform: { vertices, faces: freeform.faces } });
   });
+}
+
+// Lát cắt 5, Bước 3: moves every merged vertex in `vertexIndices` by
+// `delta` (world space).
+export function applyMeshMove(doc: MeshDoc, vertexIndices: number[], delta: Vec3, solids: Solid[]): Solid[] {
+  return applyMeshEdit(doc, vertexIndices, solids, (p) => add(p, delta));
+}
+
+// Rotates every merged vertex in `vertexIndices` by `angleDeg` around the
+// line through `centre` with direction `axis` (world space) — the free,
+// any-axis analogue of the old footprint-plane-only rotateEntityPoints.
+export function applyMeshRotate(doc: MeshDoc, vertexIndices: number[], centre: Vec3, axis: Vec3, angleDeg: number, solids: Solid[]): Solid[] {
+  return applyMeshEdit(doc, vertexIndices, solids, (p) => rotateAroundAxis(p, centre, axis, angleDeg));
+}
+
+// Scales every merged vertex in `vertexIndices` by `factor` around `centre`
+// (world space) — the free analogue of the old scaleEntityPoints.
+export function applyMeshScale(doc: MeshDoc, vertexIndices: number[], centre: Vec3, factor: number, solids: Solid[]): Solid[] {
+  return applyMeshEdit(doc, vertexIndices, solids, (p) => add(centre, mul(sub(p, centre), factor)));
 }

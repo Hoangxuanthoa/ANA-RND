@@ -637,73 +637,12 @@ export function edgesOfFace(s: Solid, face: FaceId): EdgeRef[] {
 // rotating/scaling just those points is the closest our rigid outline+
 // height model can come to "edit just this one face/edge": both levels
 // (bottom and top) always move together, since a post is always vertical
-// and the two rings always share the same (u,v) outline here — there's no
-// per-level detail to deform a prism into a non-prism shape without a real
-// mesh rewrite. Returns null when there's nothing meaningful to move:
-// - a "top"/"bottom" cap IS the whole outline — moving it sideways would
-//   shear the prism, which isn't representable; only Push/Pull (already a
-//   separate tool) makes sense for it.
-// - a circle's face/rim is defined by its `circle` formula, not free
-//   points, and a Follow Me/open-path solid has no comparable entity here.
-export function entityPointIndices(
-  s: Solid,
-  target: { kind: "face"; face: FaceId } | { kind: "edge"; a: Vec3; b: Vec3 },
-): number[] | null {
-  if (s.circle || s.sweepMesh || s.open || s.freeform) return null;
-  const n = s.pts.length;
-  if (target.kind === "face") {
-    if (typeof target.face !== "number") return null;
-    return [target.face, (target.face + 1) % n];
-  }
-  const close = (p: Vec3, q: Vec3) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 0.5;
-  const sameSeg = (a1: Vec3, b1: Vec3) => (close(a1, target.a) && close(b1, target.b)) || (close(a1, target.b) && close(b1, target.a));
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n;
-    if (sameSeg(vertex(s, i, 0), vertex(s, j, 0)) || (s.height > 0 && sameSeg(vertex(s, i, s.height), vertex(s, j, s.height)))) return [i, j];
-  }
-  if (s.height > 0) {
-    for (let i = 0; i < n; i++) {
-      if (sameSeg(vertex(s, i, 0), vertex(s, i, s.height))) return [i];
-    }
-  }
-  return null;
-}
-
 // True once a solid stops being an exact circle/polygon/star after a
 // manual per-point edit — keeping the old `circle`/`regular` tag around
 // would make a later resize/side-count change silently regenerate the
-// shape from that formula and throw the manual edit away.
+// shape from that formula and throw the manual edit away. Also used when a
+// solid "graduates" to `freeform` (see its own comment above) — a mesh-
+// edited solid has no formula left to regenerate from either.
 export function detachFromFormula(s: Solid): Solid {
   return s.circle || s.regular ? { ...s, kind: "poly", circle: undefined, regular: undefined } : s;
-}
-
-// Applies `transform` to just the outline points in `indices`, rejecting
-// the result (returning `s` unchanged) if it would self-intersect or
-// collapse — same safety net pushFace/offsetOutline already use.
-function withEntityPoints(s: Solid, indices: number[], transform: (p: Vec2) => Vec2): Solid {
-  const pts = s.pts.map((p, i) => (indices.includes(i) ? transform(p) : p));
-  if (pts.length >= 3 && (Math.abs(signedArea(pts)) < 1 || selfIntersects(pts))) return s;
-  return detachFromFormula({ ...s, pts });
-}
-
-export function scaleEntityPoints(s: Solid, indices: number[], centre: Vec2, factor: number): Solid {
-  return withEntityPoints(s, indices, (p) => [clean(centre[0] + (p[0] - centre[0]) * factor), clean(centre[1] + (p[1] - centre[1]) * factor)]);
-}
-
-export function rotateEntityPoints(s: Solid, indices: number[], centre: Vec2, angleDeg: number): Solid {
-  const rad = (angleDeg * Math.PI) / 180;
-  const [cos, sin] = [Math.cos(rad), Math.sin(rad)];
-  return withEntityPoints(s, indices, (p) => {
-    const [dx, dy] = [p[0] - centre[0], p[1] - centre[1]];
-    return [clean(centre[0] + dx * cos - dy * sin), clean(centre[1] + dx * sin + dy * cos)];
-  });
-}
-
-// The world-space centroid of an entity's points — the default pivot for
-// rotating/scaling it.
-export function entityCentre(s: Solid, indices: number[]): Vec3 {
-  const pts = indices.map((i) => s.pts[i]);
-  const cx = pts.reduce((sum, p) => sum + p[0], 0) / pts.length;
-  const cy = pts.reduce((sum, p) => sum + p[1], 0) / pts.length;
-  return fromPlane(s, [cx, cy], 0);
 }
