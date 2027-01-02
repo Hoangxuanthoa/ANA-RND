@@ -686,10 +686,6 @@ function withEntityPoints(s: Solid, indices: number[], transform: (p: Vec2) => V
   return detachFromFormula({ ...s, pts });
 }
 
-export function moveEntityPoints(s: Solid, indices: number[], delta: Vec2): Solid {
-  return withEntityPoints(s, indices, (p) => [clean(p[0] + delta[0]), clean(p[1] + delta[1])]);
-}
-
 export function scaleEntityPoints(s: Solid, indices: number[], centre: Vec2, factor: number): Solid {
   return withEntityPoints(s, indices, (p) => [clean(centre[0] + (p[0] - centre[0]) * factor), clean(centre[1] + (p[1] - centre[1]) * factor)]);
 }

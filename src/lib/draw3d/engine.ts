@@ -19,7 +19,6 @@ import {
   faceNormal,
   fromPlane,
   length,
-  moveEntityPoints,
   mul,
   planeFrom,
   pointInPolygon,
@@ -55,7 +54,7 @@ import {
   type Vec3,
 } from "./model";
 import { loadLang, saveLang, type Lang } from "./i18n";
-import { applyMeshMove, buildMeshDoc, type MeshDoc } from "./mesh";
+import { applyMeshMove, buildMeshDoc, entityFreeformIndices, globalMeshIndices, type MeshDoc } from "./mesh";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
 export type Tool =
@@ -152,21 +151,23 @@ type Action =
   | { kind: "scale"; centre: Vec3; d0: number; factor: number; ids: string[] }
   | { kind: "offset"; sourceId: string; plane: Plane; basePts: Vec2[]; distance: number; downY: number }
   | { kind: "tape"; from: Vec3; to: Vec3 }
-  // Move/Rotate/Scale applied to just one picked face/edge's own points
-  // instead of the whole solid — see entityPointIndices() in model.ts for
-  // what that can and can't represent. `plane` is the solid's own (u,v,n)
-  // frame, reused so cursor movement projects into the same local 2D space
-  // `indices` live in.
-  | { kind: "moveEntity"; solidId: string; indices: number[]; plane: Plane; base: Vec2; to: Vec2; axis: 0 | 1 | null }
+  // Rotate/Scale applied to just one picked face/edge's own points instead
+  // of the whole solid — see entityPointIndices() in model.ts for what that
+  // can and can't represent. `plane` is the solid's own (u,v,n) frame,
+  // reused so cursor movement projects into the same local 2D space
+  // `indices` live in. Move used to have its own plane-locked `moveEntity`
+  // variant here too, but it's been replaced by the free-3D `meshMove`
+  // below for EVERY entity pick, not just while "Xem > Lưới" is on — see
+  // begin()'s "move" branch.
   | { kind: "rotateEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; angle: number }
   | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number }
-  // Lát cắt 5, Bước 3: real, free 3D move of whichever mesh vertex/edge/face
-  // is picked while "Xem > Lưới" is on — `vertexIndices` are MeshDoc vertex
-  // indices (see meshPickVertexIndices), `solidIds` the solids they came
-  // from (precomputed once at begin(), just to know which originals to hide
-  // while dragging — see rebuild()). Unlike `moveEntity` above (limited to
-  // 1 solid's own footprint plane), this moves freely in world space, same
-  // 3-axis arrow-key lock as whole-solid `move`.
+  // Lát cắt 5, Bước 3: real, free 3D move of a mesh vertex/edge/face —
+  // either a normal Select-tool pick (entityFreeformIndices) or whatever
+  // "Xem > Lưới" is hovering (pickMeshEntity) — `vertexIndices` are MeshDoc
+  // vertex indices, `solidIds` the solids they came from (precomputed once
+  // at begin(), just to know which originals to hide while dragging — see
+  // rebuild()). Moves freely in world space, same 3-axis arrow-key lock as
+  // whole-solid `move`.
   | { kind: "meshMove"; solidIds: string[]; vertexIndices: number[]; base: Vec3; to: Vec3; axis: 0 | 1 | 2 | null };
 
 // A single face or edge picked out on its own — SketchUp's own click scheme
@@ -944,21 +945,21 @@ export class DrawEngine {
                   this.entityPick.face === "top" ? "the top face" : this.entityPick.face === "bottom" ? "the bottom face" : `side face #${(this.entityPick.face as number) + 1}`,
                 ) + (this.entityPick.withBorder ? this.tr(" + viền ngoài", " + outer border") : "");
           const pick = this.entityPick;
+          // Move is unconditionally free in 3D now (meshMove) — only
+          // Rotate/Scale still keep the older, footprint-plane-only limit
+          // (they haven't been ported to the mesh yet).
           const limit =
             pick.kind === "face" && (pick.face === "top" || pick.face === "bottom")
-              ? this.tr(
-                  "Di chuyển sẽ đẩy riêng mặt này theo phương đứng, như Đẩy/kéo; Xoay/Phóng to vẫn áp dụng cho cả khối",
-                  "Move will push just this face vertically, like Push/Pull; Rotate/Scale still act on the whole block",
-                )
+              ? this.tr("Xoay/Phóng to vẫn áp dụng cho cả khối", "Rotate/Scale still act on the whole block")
               : pick.kind === "edge" && pick.curve
-                ? this.tr("không áp dụng cho đường tròn", "doesn't apply to a circle")
+                ? this.tr("Xoay/Phóng to không áp dụng cho đường tròn", "Rotate/Scale don't apply to a circle")
                 : this.tr(
-                    "Di chuyển/Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối (không kéo theo chiều cao được)",
-                    "Move/Rotate/Scale will edit just it, only within the block's own base plane (can't drag along the height)",
+                    "Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối",
+                    "Rotate/Scale will edit just it, only within the block's own base plane",
                   );
           return this.tr(
-            `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to (${limit}). Bấm 3 lần liên tiếp để chọn cả khối.`,
-            `Picked ${what} of “${solid?.name ?? "?"}” on its own. Switch to Move/Rotate/Scale (${limit}). Click 3 times in a row to select the whole block.`,
+            `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Di chuyển giờ tự do trong không gian 3D (mặt/cạnh liên quan biến dạng theo); ${limit}. Bấm 3 lần liên tiếp để chọn cả khối.`,
+            `Picked ${what} of “${solid?.name ?? "?"}” on its own. Move is now free in 3D space (neighbouring faces/edges deform with it); ${limit}. Click 3 times in a row to select the whole block.`,
           );
         }
         return this.tr(
@@ -1030,12 +1031,17 @@ export class DrawEngine {
             )
           : this.tr("Bấm vào một mặt để kéo dày / đẩy vào.", "Click a face to pull it out / push it in.");
       case "move":
+        if (a?.kind === "meshMove")
+          return this.tr(
+            `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục.`,
+            `Click the destination, or type the distance + Enter. Arrow keys → ← ↑ lock an axis.`,
+          );
+        if (this.entityPick)
+          return this.tr(
+            "Bấm để di chuyển tự do mặt/cạnh đã chọn trong không gian 3D (mặt/cạnh liên quan biến dạng theo, giống SketchUp).",
+            "Click to move the picked face/edge freely in 3D space (neighbouring faces/edges deform with it, like SketchUp).",
+          );
         if (this.showMeshPreview) {
-          if (a?.kind === "meshMove")
-            return this.tr(
-              `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục.`,
-              `Click the destination, or type the distance + Enter. Arrow keys → ← ↑ lock an axis.`,
-            );
           return this.meshPick
             ? this.tr(
                 "Bấm rồi kéo để di chuyển thật đỉnh/cạnh/mặt này trong không gian 3D (mặt/cạnh liên quan biến dạng theo).",
@@ -1043,26 +1049,6 @@ export class DrawEngine {
               )
             : this.tr("Đưa chuột tới gần một đỉnh/cạnh/mặt rồi bấm để di chuyển.", "Move the mouse near a vertex/edge/face, then click to move it.");
         }
-        if (a?.kind === "moveEntity")
-          return this.tr(
-            `Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên. Mũi tên → ↑ khoá theo trục 1 (đỏ) / trục 2 (xanh lá) của mặt phẳng đáy.`,
-            `Click the destination, or type the distance + Enter — only the picked face/edge moves, the rest of the block stays put. Arrow keys → ↑ lock to axis 1 (red) / axis 2 (green) of the base plane.`,
-          );
-        if (a?.kind === "push" && this.entityPick)
-          return this.tr(
-            `Kéo theo phương đứng rồi bấm để chốt, hoặc gõ số mm rồi Enter — mặt đối diện đứng yên. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới" : "tách riêng phần mới"}.`,
-            `Drag vertically then click to confirm, or type a number in mm then Enter — the opposite face stays put. Ctrl = ${this.ctrlDown ? "SPLITTING OFF a new piece" : "split off a new piece"}.`,
-          );
-        if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom"))
-          return this.tr(
-            "Bấm rồi kéo theo phương đứng để đẩy riêng mặt này (như Đẩy/kéo, mặt đối diện đứng yên).",
-            "Click then drag vertically to push just this face (like Push/Pull, the opposite face stays put).",
-          );
-        if (this.entityPick)
-          return this.tr(
-            "Bấm để di chuyển riêng mặt/cạnh đã chọn trong mặt phẳng đáy của khối (không kéo theo chiều cao được, không áp dụng cho đường tròn).",
-            "Click to move just the picked face/edge within the block's own base plane (can't drag along the height, doesn't apply to a circle).",
-          );
         return a
           ? this.tr(
               `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`,
@@ -1170,7 +1156,6 @@ export class DrawEngine {
     if (a.kind === "scale") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     if (a.kind === "offset") return [this.tr("Khoảng offset (mm)", "Offset distance (mm)"), fmt(a.distance)];
     if (a.kind === "tape") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.from)))];
-    if (a.kind === "moveEntity") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(Math.hypot(a.to[0] - a.base[0], a.to[1] - a.base[1]))];
     if (a.kind === "rotateEntity") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
     if (a.kind === "scaleEntity") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     if (a.kind === "meshMove") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.base)))];
@@ -1807,10 +1792,36 @@ export class DrawEngine {
       }
       this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
     } else if (this.tool === "move") {
-      // "Xem > Lưới" is on: Move now edits whatever vertex/edge/face is
-      // currently under the cursor, for real — see applyMeshMove. Takes
-      // priority over the older per-entity flow below, which isn't tied to
-      // this at all (it only reacts to an `entityPick` made via Chọn).
+      // Picked a face/edge via Chọn: Move now edits just that vertex/edge/
+      // face for real, free in 3D space (no longer limited to the solid's
+      // own footprint plane, and no more special-casing top/bottom as a
+      // disguised Push/Pull — a plain meshMove of the whole top/bottom ring
+      // already does the same thing, and more, since it's not limited to
+      // moving straight along the normal). A deliberate Chọn pick (entityPick)
+      // takes priority over a bare mesh-preview hover below, which is just a
+      // live "what's under the cursor" convenience when nothing is picked.
+      const entityTarget =
+        this.entityPick?.kind === "face"
+          ? { kind: "face" as const, face: this.entityPick.face }
+          : this.entityPick?.kind === "edge"
+            ? { kind: "edge" as const, a: this.entityPick.a, b: this.entityPick.b, curve: this.entityPick.curve }
+            : null;
+      const entitySolid = this.entityPick && this.solids.find((s) => s.id === this.entityPick!.solidId);
+      const localIndices = entitySolid && entityTarget && entityFreeformIndices(entitySolid, entityTarget);
+      if (entitySolid && localIndices) {
+        const doc = this.meshDoc();
+        const vertexIndices = globalMeshIndices(doc, entitySolid.id, localIndices);
+        const base = vertexIndices.length ? doc.vertices[vertexIndices[0]] : null;
+        if (vertexIndices.length && base) {
+          this.action = { kind: "meshMove", solidIds: [entitySolid.id], vertexIndices, base, to: base, axis: null };
+          this.rebuild();
+          this.hover();
+          this.emit();
+          return;
+        }
+      }
+      // "Xem > Lưới" is on and nothing is Chọn-picked: Move edits whatever
+      // vertex/edge/face is currently under the cursor instead.
       if (this.showMeshPreview) {
         if (!this.meshPick) return;
         const doc = this.meshDoc();
@@ -1819,32 +1830,6 @@ export class DrawEngine {
         const base = doc.vertices[vertexIndices[0]];
         if (!solidIds.length || !base) return;
         this.action = { kind: "meshMove", solidIds, vertexIndices, base, to: base, axis: null };
-        this.rebuild();
-        this.hover();
-        this.emit();
-        return;
-      }
-      // Picked the top/bottom cap: there's no independent per-vertex height
-      // in this model (both rings share one flat `pts`+`height`), so the
-      // only thing "moving" that face can mean is pushing it along its own
-      // normal with the opposite face staying put — exactly Push/Pull, just
-      // reached from the Move tool too, like SketchUp lets you do.
-      if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom")) {
-        const hit = this.pickFace();
-        if (hit && hit.solid.id === this.entityPick.solidId && hit.face === this.entityPick.face) {
-          const normal = faceNormal(hit.solid, hit.face);
-          this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
-          this.rebuild();
-          this.hover();
-          this.emit();
-          return;
-        }
-      }
-      const picked = this.pickedEntityIndices();
-      if (picked) {
-        const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
-        const found = this.pointOnPlane(plane);
-        if (found) this.action = { kind: "moveEntity", solidId: picked.solid.id, indices: picked.indices, plane, base: found.q, to: found.q, axis: null };
         this.rebuild();
         this.hover();
         this.emit();
@@ -2089,10 +2074,6 @@ export class DrawEngine {
       const from = fromPlane(a.plane, [0, 0]);
       const perPixel = vec(from).distanceTo(this.camera.position) / this.host.clientHeight / 1.4;
       a.distance = Math.round((a.downY - this.pointer.y) * perPixel);
-    } else if (a.kind === "moveEntity") {
-      const found = this.pointOnPlane(a.plane);
-      if (found) a.to = a.axis === null ? found.q : a.axis === 0 ? [found.q[0], a.base[1]] : [a.base[0], found.q[1]];
-      this.lastSnap = found?.snap ?? null;
     } else if (a.kind === "rotateEntity") {
       const found = this.pointOnPlane(a.plane);
       if (found) a.angle = clean((Math.atan2(found.q[1] - a.centre[1], found.q[0] - a.centre[0]) * 180) / Math.PI);
@@ -2251,22 +2232,6 @@ export class DrawEngine {
           }
         }
       } else this.rebuild();
-    } else if (a.kind === "moveEntity") {
-      const [dx, dy] = [a.to[0] - a.base[0], a.to[1] - a.base[1]];
-      const dist = Math.hypot(dx, dy);
-      // A typed number right after picking (before moving the mouse) has no
-      // direction of its own yet — fall back to the locked axis, same as
-      // whole-solid Move does.
-      const dir: Vec2 = dist > 0.5 ? [dx / dist, dy / dist] : a.axis === 0 ? [1, 0] : a.axis === 1 ? [0, 1] : [0, 0];
-      const delta: Vec2 = numbers.length ? [dir[0] * numbers[0], dir[1] * numbers[0]] : [dx, dy];
-      if (Math.hypot(delta[0], delta[1]) > 0.05) {
-        const moved = this.solids.map((s) => (s.id === a.solidId ? moveEntityPoints(s, a.indices, delta) : s));
-        this.commit(this.syncComponentEdit(a.solidId, moved, (sib) => moveEntityPoints(sib, a.indices, delta)));
-        this.allowRetype((t) => {
-          this.action = a;
-          this.finish(t);
-        });
-      } else this.rebuild();
     } else if (a.kind === "rotateEntity") {
       const angle = numbers.length ? numbers[0] : a.angle;
       if (Math.abs(angle) > 0.05) {
@@ -2390,7 +2355,6 @@ export class DrawEngine {
       a?.kind === "move" ||
       a?.kind === "rotate" ||
       a?.kind === "scale" ||
-      a?.kind === "moveEntity" ||
       a?.kind === "rotateEntity" ||
       a?.kind === "scaleEntity" ||
       a?.kind === "meshMove";
@@ -2450,16 +2414,6 @@ export class DrawEngine {
     if (!mod && this.action?.kind === "move" && e.key.startsWith("Arrow")) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
-      this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
-      return this.hover();
-    }
-    // Same idea for an entity move (one picked face/edge), but there are only
-    // 2 local axes to lock to (the solid's own plane has no 3rd, since this
-    // kind of edit never leaves that plane) — reusing the Line tool's
-    // red/green convention for a plane's 1st/2nd axis (see cursorOnLine).
-    if (!mod && this.action?.kind === "moveEntity" && e.key.startsWith("Arrow")) {
-      e.preventDefault();
-      const axis = ({ ArrowRight: 0, ArrowUp: 1 } as const)[e.key as "ArrowRight"];
       this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
       return this.hover();
     }
@@ -2746,7 +2700,7 @@ export class DrawEngine {
     const hidden =
       (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale"
         ? new Set(a.ids)
-        : a?.kind === "moveEntity" || a?.kind === "rotateEntity" || a?.kind === "scaleEntity"
+        : a?.kind === "rotateEntity" || a?.kind === "scaleEntity"
           ? new Set([a.solidId])
           : a?.kind === "meshMove"
             ? new Set(a.solidIds)
@@ -2988,15 +2942,6 @@ export class DrawEngine {
       const source = this.solids.find((s) => s.id === a.sourceId);
       const pts = source && offsetOutline(source, a.distance);
       if (pts) loop(a.plane, pts, COLORS.pick);
-    }
-    if (a?.kind === "moveEntity") {
-      this.rebuild();
-      const solid = this.solids.find((s) => s.id === a.solidId);
-      if (solid) this.overlay.add(...this.solidObjects(moveEntityPoints(solid, a.indices, [a.to[0] - a.base[0], a.to[1] - a.base[1]]), true));
-      // Red / green = locked to the plane's 1st / 2nd axis, same convention
-      // as the Line tool (cursorOnLine) and whole-solid Move.
-      const color = a.axis === null ? COLORS.preview : [COLORS.x, COLORS.y][a.axis];
-      this.overlay.add(this.makeLine([fromPlane(a.plane, a.base), fromPlane(a.plane, a.to)], color, true));
     }
     if (a?.kind === "rotateEntity") {
       this.rebuild();

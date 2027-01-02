@@ -101,6 +101,72 @@ export function buildMeshDoc(solids: Solid[]): MeshDoc {
   return { vertices, vertexSources, edges: [...edgeKeys.values()], faces };
 }
 
+// Which of a solid's own seedFreeform-layout vertices a normal Select-tool
+// entity pick (face/edge, same shape as engine.ts's EntityPick) stands for
+// — lets picking a face/edge the usual way (no need to turn on "Xem >
+// Lưới") still drive a real, free 3D move through applyMeshMove. Move used
+// to have its own plane-locked path here (model.ts's old moveEntityPoints);
+// Rotate/Scale still use that approach (entityPointIndices), not yet
+// ported to the mesh.
+export function entityFreeformIndices(
+  s: Solid,
+  target: { kind: "face"; face: FaceId } | { kind: "edge"; a: Vec3; b: Vec3; curve?: Vec3[] },
+): number[] | null {
+  if (s.sweepMesh || s.open) return null;
+  const n = s.pts.length;
+  const hasBottom = s.height > 0;
+  const topRing = Array.from({ length: n }, (_, i) => i);
+  const bottomRing = hasBottom ? Array.from({ length: n }, (_, i) => n + i) : topRing;
+
+  if (target.kind === "face") {
+    if (target.face === "top") return topRing;
+    if (target.face === "bottom") return hasBottom ? bottomRing : null;
+    if (typeof target.face !== "number") return null;
+    const i = target.face;
+    const j = (i + 1) % n;
+    return hasBottom ? [i, j, n + i, n + j] : [i, j];
+  }
+
+  // A circle's rim (top or bottom ring as ONE loop, see EntityPick's
+  // `curve`) — tell which ring by distance to each cap's own plane.
+  if (target.curve) {
+    const p = target.curve[0];
+    const top = vertex(s, 0, s.height);
+    const dTop = Math.hypot(p[0] - top[0], p[1] - top[1], p[2] - top[2]);
+    if (!hasBottom) return topRing;
+    const bottom = vertex(s, 0, 0);
+    const dBottom = Math.hypot(p[0] - bottom[0], p[1] - bottom[1], p[2] - bottom[2]);
+    return dTop <= dBottom ? topRing : bottomRing;
+  }
+
+  const close = (p: Vec3, q: Vec3) => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < 0.5;
+  const sameSeg = (a1: Vec3, b1: Vec3) => (close(a1, target.a) && close(b1, target.b)) || (close(a1, target.b) && close(b1, target.a));
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    if (sameSeg(vertex(s, i, s.height), vertex(s, j, s.height))) return [i, j]; // top-ring loop edge
+    if (hasBottom && sameSeg(vertex(s, i, 0), vertex(s, j, 0))) return [n + i, n + j]; // bottom-ring loop edge
+  }
+  if (hasBottom) {
+    for (let i = 0; i < n; i++) {
+      if (sameSeg(vertex(s, i, 0), vertex(s, i, s.height))) return [i, n + i]; // post edge
+    }
+  }
+  return null;
+}
+
+// The global MeshDoc vertex indices standing for a solid's own local
+// (seedFreeform-layout) indices — the bridge entityFreeformIndices needs so
+// a normal Select-tool pick can drive the same meshMove/applyMeshMove path
+// "Xem > Lưới" hover-picking already uses.
+export function globalMeshIndices(doc: MeshDoc, solidId: string, localIndices: number[]): number[] {
+  const wanted = new Set(localIndices);
+  const result: number[] = [];
+  doc.vertexSources.forEach((sources, gi) => {
+    if (sources.some((src) => src.solidId === solidId && wanted.has(src.freeformIndex))) result.push(gi);
+  });
+  return result;
+}
+
 // Lát cắt 5, Bước 3: moves every merged vertex in `vertexIndices` by
 // `delta` (world space) — for each solid that contributes one of them,
 // seeds `freeform` first if it isn't there yet (detaching any circle/
