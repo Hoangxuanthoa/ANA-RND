@@ -504,12 +504,27 @@ export interface EdgeRef {
   a: Vec3;
   b: Vec3;
   faces: FaceId[];
+  // Present only for a true circle's rim: the WHOLE closed loop of points
+  // (a/b above are just its first two, kept so plain [a,b] consumers still
+  // get something reasonable). A circle's border is one continuous curve in
+  // SketchUp, not N separate straight facets — picking/highlighting it
+  // should act on the whole loop at once, not whichever tiny segment the
+  // cursor happens to be nearest to.
+  curve?: Vec3[];
 }
 
 export function edgeRefs(solids: Solid[]): EdgeRef[] {
   return solids.flatMap((s): EdgeRef[] => {
     if (s.sweepMesh) return [];
     const n = s.pts.length;
+    if (s.circle) {
+      const ring = (h: number, face: FaceId): EdgeRef => {
+        const curve = s.pts.map((_, i) => vertex(s, i, h));
+        const faces: FaceId[] = s.height > 0 ? [face, ...Array.from({ length: n }, (_, i) => i)] : [face];
+        return { solidId: s.id, a: curve[0], b: curve[1] ?? curve[0], faces, curve };
+      };
+      return s.height > 0 ? [ring(0, "bottom"), ring(s.height, "top")] : [ring(0, "top")];
+    }
     if (s.height <= 0) {
       // A flat, un-pulled outline has just the one "top" face, bordered by
       // its own outline edges.
@@ -527,7 +542,11 @@ export function edgeRefs(solids: Solid[]): EdgeRef[] {
 }
 
 export function snapSegments(solids: Solid[]): [Vec3, Vec3][] {
-  return edgeRefs(solids).map((e): [Vec3, Vec3] => [e.a, e.b]);
+  return edgeRefs(solids).flatMap((e): [Vec3, Vec3][] => {
+    if (!e.curve) return [[e.a, e.b]];
+    const curve = e.curve;
+    return curve.map((p, i): [Vec3, Vec3] => [p, curve[(i + 1) % curve.length]]);
+  });
 }
 
 // The edges bordering one face — "face + its outer edges" for a double-

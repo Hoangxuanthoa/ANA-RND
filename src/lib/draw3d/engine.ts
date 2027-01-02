@@ -148,7 +148,7 @@ type Action =
 // editing.
 type EntityPick =
   | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
-  | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean };
+  | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[] };
 
 const STORAGE_KEY = "ana-ve3d-v1";
 const GROUPS_KEY = "ana-ve3d-groups-v1";
@@ -237,6 +237,9 @@ export class DrawEngine {
   private groupCounter = 1;
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
+  // A bold preview of whatever edge is under the cursor in the Select tool,
+  // before any click — see hover()/drawOverlay().
+  private hoverEdge: EdgeRef | null = null;
   private lastClickAt = 0;
   private lastClickPos = { x: 0, y: 0 };
   private clickCount = 0;
@@ -366,12 +369,13 @@ export class DrawEngine {
   // ---------- public commands (toolbar / panels) ----------
 
   setTool(tool: Tool) {
-    this.cancel();
+    this.cancel(true);
     this.tool = tool;
     this.copyMode = false;
     this.arcMode = tool === "arc"; // the "Cung" tool is just "line" with every segment an arc
     this.redoWith = null;
     this.entityPick = null;
+    this.hoverEdge = null;
     this.clickCount = 0;
     this.lockedPlaneAxis = null;
     this.contextMenuState = null;
@@ -473,6 +477,7 @@ export class DrawEngine {
     if (!chosen.length || !box) return;
     const centre = mul(add(box.min, box.max), 0.5);
     const copies = mirrorAcrossAxis(chosen, centre, axis).map((s) => ({ ...s, id: newId(), name: `Khối ${this.counter++}` }));
+    this.preserveGroups(chosen, copies);
     this.selection = new Set(copies.map((c) => c.id));
     this.commit([...this.solids, ...copies]);
   }
@@ -501,7 +506,9 @@ export class DrawEngine {
     const step = totalAngleDeg / count;
     const copies: Solid[] = [];
     for (let i = 1; i < count; i++) {
-      copies.push(...rotateSolidsByAngle(chosen, centre, dir, step * i).map((s) => ({ ...s, id: newId() })));
+      const batch = rotateSolidsByAngle(chosen, centre, dir, step * i).map((s) => ({ ...s, id: newId() }));
+      this.preserveGroups(chosen, batch);
+      copies.push(...batch);
     }
     this.selection = new Set([...chosen.map((s) => s.id), ...copies.map((c) => c.id)]);
     this.commit([...this.solids, ...copies]);
@@ -644,7 +651,32 @@ export class DrawEngine {
   }
 
   private clone(solids: Solid[], by: Vec3): Solid[] {
-    return solids.map((s) => ({ ...translate(s, by), id: newId(), name: s.name }));
+    const copies = solids.map((s) => ({ ...translate(s, by), id: newId(), name: s.name }));
+    this.preserveGroups(solids, copies);
+    return copies;
+  }
+
+  // After copying a set of solids (new ids, same order as `originals`),
+  // keeps any Group/Component they belonged to by creating a matching NEW
+  // group for the copies — without this, Ctrl+copy / Mirror / Array of a
+  // grouped selection "explodes" into loose, ungrouped solids.
+  private preserveGroups(originals: Solid[], copies: Solid[]) {
+    const idMap = new Map(originals.map((s, i) => [s.id, copies[i]?.id]));
+    const touched = new Map<string, SolidGroup>();
+    for (const s of originals) {
+      const g = this.groupOf(s.id);
+      if (g && !touched.has(g.id)) touched.set(g.id, g);
+    }
+    if (!touched.size) return;
+    const newGroups: SolidGroup[] = [];
+    touched.forEach((g) => {
+      const memberIds = g.memberIds.map((id) => idMap.get(id)).filter((id): id is string => !!id);
+      if (memberIds.length) newGroups.push({ id: newId(), name: g.name, memberIds });
+    });
+    if (newGroups.length) {
+      this.groups = [...this.groups, ...newGroups];
+      this.saveGroups();
+    }
   }
 
   private commit(next: Solid[]) {
@@ -714,7 +746,7 @@ export class DrawEngine {
           const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
           const what =
             this.entityPick.kind === "edge"
-              ? "1 cạnh" + (this.entityPick.withFaces ? " + mặt liền kề" : "")
+              ? (this.entityPick.curve ? "cả đường tròn" : "1 cạnh") + (this.entityPick.withFaces ? " + mặt liền kề" : "")
               : (this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`) +
                 (this.entityPick.withBorder ? " + viền ngoài" : "");
           return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}” (chỉ xem — di chuyển/sửa từng mặt/cạnh sẽ làm ở bước sau). Bấm 3 lần liên tiếp để chọn cả khối (như Di chuyển/Xoay vẫn dùng).`;
@@ -924,7 +956,11 @@ export class DrawEngine {
     if (!found) return null;
     const from = a.pts[a.pts.length - 1];
     const [dx, dy] = [found.q[0] - from[0], found.q[1] - from[1]];
-    if (!found.snap && !this.arcMode) {
+    // Axis-snap the NEXT point same as the Line tool — including the Cung
+    // tool's end point (this::arcMode is true throughout it). Only skipped
+    // once that end point is set and the cursor is instead placing the
+    // via/bulge point (a.arcEnd), which must stay free to curve.
+    if (!found.snap && !a.arcEnd) {
       if (Math.abs(dy) < Math.abs(dx) * 0.07) return [found.q[0], from[1]];
       if (Math.abs(dx) < Math.abs(dy) * 0.07) return [from[0], found.q[1]];
     }
@@ -1027,6 +1063,7 @@ export class DrawEngine {
     this.tipEl.style.display = "none";
     if (!this.action) {
       this.lastSnap = null;
+      this.hoverEdge = null;
       this.drawOverlay();
     }
   };
@@ -1160,7 +1197,7 @@ export class DrawEngine {
       const solidId = edge ? edge.solidId : hit!.solid.id;
       this.selection = new Set();
       this.entityPick = edge
-        ? { kind: "edge", solidId, a: edge.a, b: edge.b, faces: edge.faces, withFaces: withNeighbors }
+        ? { kind: "edge", solidId, a: edge.a, b: edge.b, faces: edge.faces, withFaces: withNeighbors, curve: edge.curve }
         : { kind: "face", solidId, face: hit!.face, withBorder: withNeighbors };
     }
     this.redoWith = null;
@@ -1180,14 +1217,21 @@ export class DrawEngine {
     const { x, y } = this.pointer;
     let best: { e: EdgeRef; d: number } | null = null;
     for (const e of edgeRefs(this.solids.filter((s) => !s.hidden))) {
-      const pa = this.screenOf(e.a);
-      const pb = this.screenOf(e.b);
-      if (pa.behind || pb.behind) continue;
-      const d = distToSegment(x, y, pa.x, pa.y, pb.x, pb.y);
-      if (d > SNAP_PX || (best && d >= best.d)) continue;
-      const t = segmentParam(x, y, pa.x, pa.y, pb.x, pb.y);
-      const point: Vec3 = [e.a[0] + (e.b[0] - e.a[0]) * t, e.a[1] + (e.b[1] - e.a[1]) * t, e.a[2] + (e.b[2] - e.a[2]) * t];
-      if (this.visible(point)) best = { e, d };
+      // A circle's rim (e.curve) is one logical edge made of many straight
+      // sub-segments — check the cursor against all of them, but the match
+      // is still the WHOLE EdgeRef, so the nearest point anywhere on the rim
+      // picks out the whole circle, not one tiny facet of it.
+      const segments: [Vec3, Vec3][] = e.curve ? e.curve.map((p, i): [Vec3, Vec3] => [p, e.curve![(i + 1) % e.curve!.length]]) : [[e.a, e.b]];
+      for (const [pa3, pb3] of segments) {
+        const pa = this.screenOf(pa3);
+        const pb = this.screenOf(pb3);
+        if (pa.behind || pb.behind) continue;
+        const d = distToSegment(x, y, pa.x, pa.y, pb.x, pb.y);
+        if (d > SNAP_PX || (best && d >= best.d)) continue;
+        const t = segmentParam(x, y, pa.x, pa.y, pb.x, pb.y);
+        const point: Vec3 = [pa3[0] + (pb3[0] - pa3[0]) * t, pa3[1] + (pb3[1] - pa3[1]) * t, pa3[2] + (pb3[2] - pa3[2]) * t];
+        if (this.visible(point)) best = { e, d };
+      }
     }
     return best?.e ?? null;
   }
@@ -1358,7 +1402,7 @@ export class DrawEngine {
     this.emit();
   }
 
-  private closeLine() {
+  private closeLine(): void {
     const a = this.action;
     if (!a || a.kind !== "line") return;
     let pts = a.pts;
@@ -1379,7 +1423,13 @@ export class DrawEngine {
   private hover() {
     this.lastSnap = null;
     const a = this.action;
-    if (this.tool === "select") return;
+    if (this.tool === "select") {
+      // A bold preview of the edge under the cursor, BEFORE any click — "chỉ
+      // vào" should already show what a click would pick, like SketchUp.
+      this.hoverEdge = this.findEdge();
+      this.drawOverlay();
+      return;
+    }
     if (!a) {
       this.lastSnap = this.findSnap();
     } else if (a.kind === "rect") {
@@ -1620,8 +1670,18 @@ export class DrawEngine {
     this.commit([...this.solids, solid]);
   }
 
-  private cancel() {
-    const hidOriginals = this.action?.kind === "move" || this.action?.kind === "rotate" || this.action?.kind === "scale";
+  // `autoFinish`: used when switching tools (setTool always cancels first) —
+  // a line/arc with enough points already drawn for a valid shape gets
+  // finished instead of thrown away, since switching tools mid-draw (e.g.
+  // Space = Chọn) used to silently destroy real work. Escape (the one true
+  // "abandon this shape" gesture, paired with Backspace's point-by-point
+  // undo) keeps the old discard-everything behaviour.
+  private cancel(autoFinish = false): void {
+    const a = this.action;
+    if (autoFinish && a?.kind === "line" && a.pts.length >= 3 && Math.abs(signedArea(a.pts)) >= 1 && !selfIntersects(a.pts)) {
+      return this.closeLine();
+    }
+    const hidOriginals = a?.kind === "move" || a?.kind === "rotate" || a?.kind === "scale";
     this.action = null;
     this.typed = "";
     if (hidOriginals) this.rebuild();
@@ -1898,6 +1958,21 @@ export class DrawEngine {
     this.overlay.add(point);
   }
 
+  // A visibly BOLD line between two points — a thin world-space tube, since
+  // WebGL's own line width is effectively stuck at 1px on most platforms.
+  // Used for the Select tool's hover preview (see drawOverlay).
+  private boldEdge(a: Vec3, b: Vec3, color: number) {
+    const from = vec(a);
+    const to = vec(b);
+    const len = from.distanceTo(to);
+    if (len < 0.01) return;
+    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(1.8, 1.8, len, 8), new THREE.MeshBasicMaterial({ color, depthTest: false }));
+    mesh.position.copy(from).lerp(to, 0.5);
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), to.clone().sub(from).normalize());
+    mesh.renderOrder = 9;
+    this.overlay.add(mesh);
+  }
+
   // A world-axis-aligned wireframe box (12 edges) — used for a selected
   // group/component's bounding box.
   private drawBoundingBox(box: Box, color: number) {
@@ -2090,6 +2165,16 @@ export class DrawEngine {
         this.dotAt(start.point, color);
       }
     }
+    // A bold preview of the edge under the cursor, Select tool, before any
+    // click — "chỉ vào cạnh" should already show what a click would pick.
+    if (this.hoverEdge && this.tool === "select" && this.pointer.inside) {
+      const e = this.hoverEdge;
+      if (e.curve) {
+        for (let i = 0; i < e.curve.length; i++) this.boldEdge(e.curve[i], e.curve[(i + 1) % e.curve.length], COLORS.entity);
+      } else {
+        this.boldEdge(e.a, e.b, COLORS.entity);
+      }
+    }
     // A fully-selected group/component: one blue bounding box around all its
     // members, SketchUp-style — on top of whatever per-solid highlighting
     // rebuild() already applied. Skipped mid-drag (an active move/rotate/
@@ -2098,18 +2183,29 @@ export class DrawEngine {
       const box = boundsOf(this.chosen());
       if (box) this.drawBoundingBox(box, COLORS.entity);
     }
+    // A statically-selected whole solid/group (3-click, or a group select) —
+    // not the narrower 1/2-click face/edge pick, and not a live drag preview
+    // — gets the SAME look as picking one face/edge, applied to every face
+    // and edge: stipple everywhere, every edge blue. One consistent
+    // "this is selected" language everywhere, not just the narrower pick.
+    if (!a && !this.entityPick) {
+      for (const s of this.chosen()) this.stippleWholeSolid(s);
+    }
     if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
     if (this.entityPick) {
       const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
       if (!solid) this.entityPick = null;
       else if (this.entityPick.kind === "edge") {
-        this.overlay.add(this.makeLine([this.entityPick.a, this.entityPick.b], COLORS.entity, true));
-        this.dotAt(this.entityPick.a, COLORS.entity);
-        this.dotAt(this.entityPick.b, COLORS.entity);
-        if (this.entityPick.withFaces) for (const f of this.entityPick.faces) this.stippleFace(solid, f, COLORS.entity);
+        const curve = this.entityPick.curve;
+        this.overlay.add(this.makeLine(curve ? [...curve, curve[0]] : [this.entityPick.a, this.entityPick.b], COLORS.entity, true));
+        if (!curve) {
+          this.dotAt(this.entityPick.a, COLORS.entity);
+          this.dotAt(this.entityPick.b, COLORS.entity);
+        }
+        if (this.entityPick.withFaces) this.stippleFaces(solid, this.entityPick.faces);
       } else {
         this.stippleFace(solid, this.entityPick.face, COLORS.entity);
-        if (this.entityPick.withBorder) for (const e of edgesOfFace(solid, this.entityPick.face)) this.overlay.add(this.makeLine([e.a, e.b], COLORS.entity, true));
+        if (this.entityPick.withBorder) for (const e of edgesOfFace(solid, this.entityPick.face)) this.drawEdgeRef(e, COLORS.entity);
       }
     }
   }
@@ -2117,6 +2213,37 @@ export class DrawEngine {
   // SketchUp's own look for a selected face: a sparse grid of dots across it
   // (a "stipple"), instead of a solid highlight fill — reused for both a
   // direct face pick and an edge pick's "+ mặt liền kề" expansion.
+  // Every face stippled, every edge blue — a whole selected solid gets the
+  // exact same treatment a single face/edge pick would, just applied to all
+  // of it at once (see the call site in drawOverlay).
+  private stippleWholeSolid(solid: Solid) {
+    if (solid.sweepMesh) return; // a Follow Me tube has no per-segment face concept yet
+    const faces: FaceId[] = solid.height > 0 ? ["top", "bottom", ...solid.pts.map((_, i) => i)] : ["top"];
+    this.stippleFaces(solid, faces);
+    for (const e of edgeRefs([solid])) this.drawEdgeRef(e, COLORS.entity);
+  }
+
+  // Draws a plain edge (2 points) or, for a circle's rim, the whole closed
+  // curve — used anywhere an EdgeRef needs drawing (border-edge loops).
+  private drawEdgeRef(e: EdgeRef, color: number) {
+    this.overlay.add(this.makeLine(e.curve ? [...e.curve, e.curve[0]] : [e.a, e.b], color, true));
+  }
+
+  // Stipples each DISTINCT face in `faces` once — an edge-pick's adjacent
+  // faces can repeat the same logical face many times (a circle's rim lists
+  // every one of its side-wall indices, all of which are really "the one
+  // round wall"), so naively looping would stipple the same wall over and
+  // over.
+  private stippleFaces(solid: Solid, faces: FaceId[]) {
+    const seen = new Set<string>();
+    for (const f of faces) {
+      const key = solid.circle && typeof f === "number" ? "side" : String(f);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.stippleFace(solid, f, COLORS.entity);
+    }
+  }
+
   private stippleFace(solid: Solid, face: FaceId, color: number) {
     const SPACING = 16; // mm between dots
     const pts: Vec3[] = [];
@@ -2129,6 +2256,22 @@ export class DrawEngine {
       for (let x = x0 + SPACING / 2; x < x1; x += SPACING) {
         for (let y = y0 + SPACING / 2; y < y1; y += SPACING) {
           if (pointInPolygon([x, y], solid.pts)) pts.push(fromPlane(solid, [x, y], h));
+        }
+      }
+    } else if (solid.circle) {
+      // A circle's side isn't really N separate facets — one click on it
+      // (or expanding an edge-pick onto it) stipples the WHOLE round wall.
+      const n = solid.pts.length;
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        const [ax, ay] = solid.pts[i];
+        const [bx, by] = solid.pts[j];
+        const len = Math.hypot(bx - ax, by - ay);
+        for (let s = SPACING / 2; s < len; s += SPACING) {
+          for (let h = SPACING / 2; h < solid.height; h += SPACING) {
+            const t = s / len;
+            pts.push(fromPlane(solid, [ax + (bx - ax) * t, ay + (by - ay) * t], h));
+          }
         }
       }
     } else {
