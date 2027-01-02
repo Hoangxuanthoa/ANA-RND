@@ -440,6 +440,9 @@ function MenuBar({
         <MenuItem checked={!!state?.showHiddenGeometry} onClick={() => run(() => engine?.toggleHiddenGeometry())}>
           Hình học đã ẩn (Hidden Geometry)
         </MenuItem>
+        <MenuItem checked={!!state?.showMeshPreview} onClick={() => run(() => engine?.toggleMeshPreview())}>
+          Lưới (thử nghiệm) — chỉ xem
+        </MenuItem>
       </MenuEntry>
       <MenuEntry label="Cửa sổ" open={open === "window"} onOpen={() => setOpen(open === "window" ? null : "window")} onHoverSwitch={() => open && setOpen("window")}>
         <MenuItem onClick={() => run(onTogglePanel)}>{showPanel ? "Ẩn khay bên phải" : "Hiện khay bên phải"}</MenuItem>

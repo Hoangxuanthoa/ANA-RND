@@ -54,6 +54,7 @@ import {
   type Vec2,
   type Vec3,
 } from "./model";
+import { buildMeshDoc, type MeshDoc } from "./mesh";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
 export type Tool =
@@ -117,6 +118,7 @@ export interface EngineState {
   activeGroupKind: "group" | "component" | null;
   hasHidden: boolean;
   showHiddenGeometry: boolean;
+  showMeshPreview: boolean;
   contextMenu: ContextMenuState | null;
   entityPick: EntityPick | null;
 }
@@ -271,6 +273,13 @@ export class DrawEngine {
   // "Xem > Hình học đã ẩn" — shows every hidden object/face/edge as a small
   // dashed ghost instead of fully invisible, like SketchUp's View menu.
   private showHiddenGeometry = false;
+  // "Xem > Lưới (thử nghiệm)" — Lát cắt 5, Bước 1: view-only preview of the
+  // shared vertex/edge/face mesh derived from `this.solids` (see mesh.ts).
+  // Hover highlights whichever is nearest the cursor (vertex > edge > face);
+  // nothing here can be clicked or edited yet — see meshDoc()/pickMeshEntity().
+  private showMeshPreview = false;
+  private meshDocCache: { solids: Solid[]; doc: MeshDoc } | null = null;
+  private meshPick: { kind: "vertex" | "edge" | "face"; index: number } | null = null;
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
   // A bold preview of whatever edge is under the cursor in the Select tool,
@@ -885,6 +894,7 @@ export class DrawEngine {
       activeGroupKind: this.activeGroup?.kind ?? null,
       hasHidden: this.solids.some((s) => this.isHidden(s)),
       showHiddenGeometry: this.showHiddenGeometry,
+      showMeshPreview: this.showMeshPreview,
       contextMenu: this.contextMenuState,
       entityPick: this.entityPick,
     });
@@ -898,6 +908,7 @@ export class DrawEngine {
   }
 
   private hintTextBase(): string {
+    if (this.showMeshPreview) return this.meshPreviewHint();
     const a = this.action;
     switch (this.tool) {
       case "select":
@@ -974,6 +985,26 @@ export class DrawEngine {
       default:
         return a ? "Bấm điểm thứ hai để xem khoảng cách." : "Bấm điểm thứ nhất.";
     }
+  }
+
+  // "Xem > Lưới (thử nghiệm)" is on — describes whatever pickMeshEntity()
+  // found, instead of the normal per-tool hint (this mode doesn't draw or
+  // edit anything, just confirms the mesh is built/picked correctly).
+  private meshPreviewHint(): string {
+    if (!this.meshPick) return "Xem lưới (thử nghiệm): đưa chuột qua mô hình để xem đỉnh/cạnh/mặt được nhận diện từ lưới dùng chung (đỉnh ưu tiên hơn cạnh, cạnh ưu tiên hơn mặt). Chỉ xem, chưa sửa được.";
+    const doc = this.meshDoc();
+    const fmtP = (p: Vec3) => `(${Math.round(p[0])}, ${Math.round(p[1])}, ${Math.round(p[2])})`;
+    if (this.meshPick.kind === "vertex") {
+      return `ĐỈNH #${this.meshPick.index} — toạ độ ${fmtP(doc.vertices[this.meshPick.index])} mm.`;
+    }
+    if (this.meshPick.kind === "edge") {
+      const [ia, ib] = doc.edges[this.meshPick.index];
+      return `CẠNH #${this.meshPick.index} — giữa đỉnh #${ia} ${fmtP(doc.vertices[ia])} và #${ib} ${fmtP(doc.vertices[ib])}.`;
+    }
+    const face = doc.faces[this.meshPick.index];
+    const solid = this.solids.find((s) => s.id === face.solidId);
+    const faceLabel = face.face === "top" ? "mặt trên" : face.face === "bottom" ? "mặt đáy" : `mặt bên #${(face.face as number) + 1}`;
+    return `MẶT #${this.meshPick.index} — ${face.verts.length} đỉnh, ${faceLabel} của “${solid?.name ?? "?"}”.`;
   }
 
   private measureText(): [string, string] {
@@ -1250,6 +1281,61 @@ export class DrawEngine {
     this.showHiddenGeometry = !this.showHiddenGeometry;
     this.drawOverlay();
     this.emit();
+  }
+
+  // "Xem > Lưới (thử nghiệm)" — Lát cắt 5, Bước 1 (xem trước khi sửa).
+  toggleMeshPreview() {
+    this.showMeshPreview = !this.showMeshPreview;
+    if (!this.showMeshPreview) this.meshPick = null;
+    this.hover();
+    // hover()'s "select" tool branch only emits when the mesh preview is ON
+    // (see its own comment) — toggling OFF still needs this, both for the
+    // menu's own checkmark and to drop the now-stale hint text immediately.
+    this.emit();
+  }
+
+  // Builds once per distinct `this.solids` reference (only changes on
+  // commit/undo/redo, never on a bare mouse move) instead of every hover().
+  private meshDoc(): MeshDoc {
+    if (this.meshDocCache?.solids !== this.solids) this.meshDocCache = { solids: this.solids, doc: buildMeshDoc(this.solids) };
+    return this.meshDocCache.doc;
+  }
+
+  // Vertex > edge > face, by on-screen distance to the cursor — same
+  // priority convention findSnap() already uses for points vs edges, just
+  // over the derived mesh instead of per-solid snap candidates. Faces are
+  // found by reusing the existing 3D raycast in pickFace() (it already does
+  // the real triangle intersection against what's actually rendered) and
+  // mapping the (solid, face) result back to this MeshDoc's face index.
+  private pickMeshEntity(): { kind: "vertex" | "edge" | "face"; index: number } | null {
+    const doc = this.meshDoc();
+    const { x, y } = this.pointer;
+    let bestVertex: { index: number; d: number } | null = null;
+    for (let i = 0; i < doc.vertices.length; i++) {
+      const s = this.screenOf(doc.vertices[i]);
+      if (s.behind) continue;
+      const d = Math.hypot(s.x - x, s.y - y);
+      if (d <= SNAP_PX && (!bestVertex || d < bestVertex.d) && this.visible(doc.vertices[i])) bestVertex = { index: i, d };
+    }
+    if (bestVertex) return { kind: "vertex", index: bestVertex.index };
+
+    this.setRay();
+    let bestEdge: { index: number; d: number } | null = null;
+    for (let i = 0; i < doc.edges.length; i++) {
+      const [a, b] = doc.edges[i];
+      const onSegment = new THREE.Vector3();
+      this.raycaster.ray.distanceSqToSegment(vec(doc.vertices[a]), vec(doc.vertices[b]), undefined, onSegment);
+      const s = this.screenOf(arr(onSegment));
+      if (s.behind) continue;
+      const d = Math.hypot(s.x - x, s.y - y);
+      if (d <= SNAP_PX - 3 && (!bestEdge || d < bestEdge.d) && this.visible(arr(onSegment))) bestEdge = { index: i, d };
+    }
+    if (bestEdge) return { kind: "edge", index: bestEdge.index };
+
+    const hit = this.pickFace();
+    if (!hit) return null;
+    const index = doc.faces.findIndex((f) => f.solidId === hit.solid.id && f.face === hit.face);
+    return index >= 0 ? { kind: "face", index } : null;
   }
 
   private isHidden(s: Solid): boolean {
@@ -1748,12 +1834,17 @@ export class DrawEngine {
 
   private hover() {
     this.lastSnap = null;
+    this.meshPick = this.showMeshPreview ? this.pickMeshEntity() : null;
     const a = this.action;
     if (this.tool === "select") {
       // A bold preview of the edge under the cursor, BEFORE any click — "chỉ
       // vào" should already show what a click would pick, like SketchUp.
       this.hoverEdge = this.findEdge();
       this.drawOverlay();
+      // Normally nothing here needs a React re-render on a bare hover (no
+      // click yet) — but the mesh-preview hint text (what vertex/edge/face
+      // is under the cursor right now) does need to live-update with it.
+      if (this.showMeshPreview) this.emit();
       return;
     }
     if (!a) {
@@ -2518,6 +2609,32 @@ export class DrawEngine {
           for (const e of edgeRefs([s])) {
             if (s.hiddenEdgeKeys.includes(e.key)) dashed(e);
           }
+        }
+      }
+    }
+
+    // "Xem > Lưới (thử nghiệm)" — highlights whichever vertex/edge/face
+    // pickMeshEntity() found under the cursor; view-only, see toggleMeshPreview().
+    if (this.meshPick) {
+      const doc = this.meshDoc();
+      if (this.meshPick.kind === "vertex") {
+        this.dotAt(doc.vertices[this.meshPick.index], COLORS.x);
+      } else if (this.meshPick.kind === "edge") {
+        const [ia, ib] = doc.edges[this.meshPick.index];
+        this.boldEdge(doc.vertices[ia], doc.vertices[ib], COLORS.entity);
+      } else {
+        const face = doc.faces[this.meshPick.index];
+        const positions: number[] = [];
+        for (let i = 1; i + 1 < face.verts.length; i++) {
+          positions.push(...doc.vertices[face.verts[0]], ...doc.vertices[face.verts[i]], ...doc.vertices[face.verts[i + 1]]);
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+        this.overlay.add(
+          new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: COLORS.y, side: THREE.DoubleSide, transparent: true, opacity: 0.45, depthTest: false })),
+        );
+        for (let i = 0; i < face.verts.length; i++) {
+          this.boldEdge(doc.vertices[face.verts[i]], doc.vertices[face.verts[(i + 1) % face.verts.length]], COLORS.y);
         }
       }
     }
