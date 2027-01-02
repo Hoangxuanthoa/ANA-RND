@@ -153,7 +153,7 @@ type Action =
 // editing.
 export type EntityPick =
   | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
-  | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[] };
+  | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[]; key: string };
 
 const STORAGE_KEY = "ana-ve3d-v1";
 const GROUPS_KEY = "ana-ve3d-groups-v1";
@@ -694,6 +694,19 @@ export class DrawEngine {
     if (group) this.enterGroup(group);
   }
 
+  // "Làm duy nhất" (Make Unique) — detaches the selected Component instance
+  // from its shared definition: from now on, editing its shape no longer
+  // touches any sibling instance (and vice versa). It stays a Component
+  // (kind unchanged) — just its own, no longer shared with anything.
+  makeUniqueSelected() {
+    const group = this.fullGroupSelected();
+    if (!group || group.kind !== "component") return;
+    const defId = newId();
+    this.groups = this.groups.map((g) => (g.id === group.id ? { ...g, componentDefId: defId } : g));
+    this.saveGroups();
+    this.emit();
+  }
+
   exitActiveGroup() {
     if (!this.activeGroup) return;
     this.activeGroup = null;
@@ -813,7 +826,7 @@ export class DrawEngine {
       canUngroup: this.groups.some((g) => g.memberIds.some((id) => this.selection.has(id))),
       activeGroupName: this.activeGroup?.name ?? null,
       activeGroupKind: this.activeGroup?.kind ?? null,
-      hasHidden: this.solids.some((s) => s.hidden || s.hiddenFaces?.length),
+      hasHidden: this.solids.some((s) => this.isHidden(s)),
       contextMenu: this.contextMenuState,
       entityPick: this.entityPick,
     });
@@ -1083,7 +1096,7 @@ export class DrawEngine {
       target,
       groupName: fullGroup?.name ?? null,
       groupKind: fullGroup?.kind ?? null,
-      hasHidden: this.solids.some((s) => s.hidden || s.hiddenFaces?.length),
+      hasHidden: this.solids.some((s) => this.isHidden(s)),
     };
     this.emit();
   };
@@ -1135,8 +1148,12 @@ export class DrawEngine {
   }
 
   unhideAll() {
-    if (!this.solids.some((s) => s.hidden || s.hiddenFaces?.length)) return;
-    this.commit(this.solids.map((s) => (s.hidden || s.hiddenFaces?.length ? { ...s, hidden: false, hiddenFaces: undefined } : s)));
+    if (!this.solids.some((s) => this.isHidden(s))) return;
+    this.commit(this.solids.map((s) => (this.isHidden(s) ? { ...s, hidden: false, hiddenFaces: undefined, hiddenEdgeKeys: undefined } : s)));
+  }
+
+  private isHidden(s: Solid): boolean {
+    return !!(s.hidden || s.hiddenFaces?.length || s.hiddenEdgeKeys?.length);
   }
 
   // Hides just the picked face ("Ẩn mặt này" — the entity-pick's narrower
@@ -1147,6 +1164,16 @@ export class DrawEngine {
     const { solidId, face } = this.entityPick;
     this.entityPick = null;
     this.commit(this.solids.map((s) => (s.id === solidId ? { ...s, hiddenFaces: [...(s.hiddenFaces ?? []), face] } : s)));
+  }
+
+  // Hides just the picked edge ("Ẩn cạnh này") — for a circle's rim
+  // (entityPick.curve set) this hides the WHOLE curve, since it's one
+  // logical edge, same as everywhere else that treats it as such.
+  hideEntityEdge() {
+    if (this.entityPick?.kind !== "edge") return;
+    const { solidId, key } = this.entityPick;
+    this.entityPick = null;
+    this.commit(this.solids.map((s) => (s.id === solidId ? { ...s, hiddenEdgeKeys: [...(s.hiddenEdgeKeys ?? []), key] } : s)));
   }
 
   private track(e: PointerEvent) {
@@ -1271,12 +1298,15 @@ export class DrawEngine {
   // `selection`, just now reached a different way (1/2 clicks pick a single
   // entity instead, see selectEntityAt).
   private selectWholeAt(extend: boolean) {
-    const hit = this.pickFace();
+    // An open path (bare line/arc) has no face to raycast against — findEdge
+    // still works, since it picks by screen-space proximity to the segments
+    // themselves, not a mesh.
+    const solidId = this.pickFace()?.solid.id ?? this.findEdge()?.solidId;
     this.entityPick = null;
     if (!extend) this.selection.clear();
-    if (hit) {
-      if (extend && this.selection.has(hit.solid.id)) this.selection.delete(hit.solid.id);
-      else this.selection.add(hit.solid.id);
+    if (solidId) {
+      if (extend && this.selection.has(solidId)) this.selection.delete(solidId);
+      else this.selection.add(solidId);
     }
     this.redoWith = null;
     this.rebuild();
@@ -1316,7 +1346,7 @@ export class DrawEngine {
       const solidId = edge ? edge.solidId : hit!.solid.id;
       this.selection = new Set();
       this.entityPick = edge
-        ? { kind: "edge", solidId, a: edge.a, b: edge.b, faces: edge.faces, withFaces: withNeighbors, curve: edge.curve }
+        ? { kind: "edge", solidId, a: edge.a, b: edge.b, faces: edge.faces, withFaces: withNeighbors, curve: edge.curve, key: edge.key }
         : { kind: "face", solidId, face: hit!.face, withBorder: withNeighbors };
     }
     this.redoWith = null;
@@ -1334,8 +1364,10 @@ export class DrawEngine {
   // can't "see through" it to a back edge.
   private findEdge(): EdgeRef | null {
     const { x, y } = this.pointer;
+    const byId = new Map(this.solids.map((s) => [s.id, s]));
     let best: { e: EdgeRef; d: number } | null = null;
     for (const e of edgeRefs(this.solids.filter((s) => !s.hidden))) {
+      if (byId.get(e.solidId)?.hiddenEdgeKeys?.includes(e.key)) continue;
       // A circle's rim (e.curve) is one logical edge made of many straight
       // sub-segments — check the cursor against all of them, but the match
       // is still the WHOLE EdgeRef, so the nearest point anywhere on the rim
@@ -1386,9 +1418,10 @@ export class DrawEngine {
     this.redoWith = null;
     if (this.tool === "eraser") {
       // One click, one delete — no dragging action to track, like SketchUp's
-      // Eraser (click each entity to remove it).
-      const hit = this.pickFace();
-      if (hit) this.commit(this.solids.filter((s) => s.id !== hit.solid.id));
+      // Eraser (click each entity to remove it). findEdge() is the fallback
+      // for an open path (a bare line/arc), which has no face to raycast.
+      const id = this.pickFace()?.solid.id ?? this.findEdge()?.solidId;
+      if (id) this.commit(this.solids.filter((s) => s.id !== id));
       return;
     }
     if (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line" || this.tool === "arc") {
@@ -1414,7 +1447,7 @@ export class DrawEngine {
     } else if (this.tool === "move") {
       const snap = this.findSnap();
       const hit = this.pickFace();
-      const under = hit?.solid.id ?? null;
+      const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
       if (under && !this.selection.has(under)) this.selection = new Set([under]);
       if (!this.selection.size) return;
       const base = snap?.p ?? hit?.point;
@@ -1424,7 +1457,7 @@ export class DrawEngine {
     } else if (this.tool === "rotate") {
       const snap = this.findSnap();
       const hit = this.pickFace();
-      const under = hit?.solid.id ?? null;
+      const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
       if (under && !this.selection.has(under)) this.selection = new Set([under]);
       if (!this.selection.size) return;
       const centre = snap?.p ?? hit?.point;
@@ -1437,7 +1470,7 @@ export class DrawEngine {
       this.rebuild();
     } else if (this.tool === "scale") {
       const hit = this.pickFace();
-      const under = hit?.solid.id ?? null;
+      const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
       if (under && !this.selection.has(under)) this.selection = new Set([under]);
       if (!this.selection.size) return;
       const from = this.findSnap()?.p ?? hit?.point;
@@ -1508,12 +1541,12 @@ export class DrawEngine {
       a.arcEnd = null;
       if (Math.hypot(a.pts[a.pts.length - 1][0], a.pts[a.pts.length - 1][1]) < 0.5) {
         a.pts.pop();
-        return this.closeLine();
+        return this.finishLine(a, true);
       }
     } else {
       if (Math.hypot(q[0] - last[0], q[1] - last[1]) < 0.5) return;
       if (this.arcMode) a.arcEnd = q;
-      else if (closes(q)) return this.closeLine();
+      else if (closes(q)) return this.finishLine(a, true);
       else a.pts.push(q);
     }
     this.typed = "";
@@ -1521,19 +1554,36 @@ export class DrawEngine {
     this.emit();
   }
 
-  private closeLine(): void {
-    const a = this.action;
-    if (!a || a.kind !== "line") return;
+  // Finishes the in-progress line/arc as well as it can: a closed shape (3+
+  // points enclosing some area, not self-intersecting) becomes a normal
+  // filled Solid; anything else with 2+ points becomes an OPEN path (just
+  // the edges, no face) — SketchUp itself commits even a bare 2-point line,
+  // or a lone arc, as a real edge, so losing that to an accidental Escape/
+  // Space/Enter would be a real regression, not just an inconvenience.
+  // `attemptClose`: true only when the user actually asked to close the
+  // shape (clicked back near the start point, or pressed Enter with no
+  // typed text — both long-standing "close it" gestures) — NOT true for
+  // switching tools/Escape mid-draw. This matters because signedArea() on
+  // an open run of points (e.g. a single arc from A to B) is never really
+  // zero — the implicit straight chord from the last point back to the
+  // first always encloses SOME area — so without this flag, finishing a
+  // bare arc via Space/tool-switch would wrongly read as "a closed shape"
+  // and turn into a filled surface instead of staying just a curve.
+  private finishLine(a: Extract<Action, { kind: "line" }>, attemptClose: boolean): void {
     let pts = a.pts;
     let soft = a.soft;
-    if (pts.length < 3 || Math.abs(signedArea(pts)) < 1 || selfIntersects(pts)) return this.cancel();
-    if (signedArea(pts) < 0) {
-      pts = [...pts].reverse();
-      soft = soft.map((i) => pts.length - 1 - i);
-    }
+    const closed = attemptClose && pts.length >= 3 && Math.abs(signedArea(pts)) >= 1 && !selfIntersects(pts);
     this.action = null;
     this.typed = "";
-    this.addSolid("poly", a.plane, pts, soft);
+    if (closed) {
+      if (signedArea(pts) < 0) {
+        pts = [...pts].reverse();
+        soft = soft.map((i) => pts.length - 1 - i);
+      }
+      this.addSolid("poly", a.plane, pts, soft);
+    } else if (pts.length >= 2) {
+      this.addSolid("poly", a.plane, pts, soft, undefined, undefined, true);
+    }
     this.drawOverlay();
   }
 
@@ -1771,7 +1821,15 @@ export class DrawEngine {
     this.emit();
   }
 
-  private addSolid(kind: Solid["kind"], plane: Plane, pts: Vec2[], soft: number[] = [], circle?: Solid["circle"], regular?: Solid["regular"]) {
+  private addSolid(
+    kind: Solid["kind"],
+    plane: Plane,
+    pts: Vec2[],
+    soft: number[] = [],
+    circle?: Solid["circle"],
+    regular?: Solid["regular"],
+    open?: boolean,
+  ) {
     const solid: Solid = {
       id: newId(),
       name: `Khối ${this.counter++}`,
@@ -1785,6 +1843,7 @@ export class DrawEngine {
       circle,
       regular,
       height: 0,
+      open,
     };
     this.selection = new Set([solid.id]);
     this.commit([...this.solids, solid]);
@@ -1798,8 +1857,8 @@ export class DrawEngine {
   // undo) keeps the old discard-everything behaviour.
   private cancel(autoFinish = false): void {
     const a = this.action;
-    if (autoFinish && a?.kind === "line" && a.pts.length >= 3 && Math.abs(signedArea(a.pts)) >= 1 && !selfIntersects(a.pts)) {
-      return this.closeLine();
+    if (autoFinish && a?.kind === "line" && a.pts.length >= 2) {
+      return this.finishLine(a, false);
     }
     const hidOriginals = a?.kind === "move" || a?.kind === "rotate" || a?.kind === "scale";
     this.action = null;
@@ -1925,7 +1984,7 @@ export class DrawEngine {
     const text = this.typed.trim();
     const a = this.action;
     if (a?.kind === "line") {
-      if (!text) return this.closeLine();
+      if (!text) return this.finishLine(a, true);
       const to = this.cursorOnLine(a);
       const distance = Number(text.replace(",", "."));
       if (!to || !Number.isFinite(distance)) return;
@@ -1933,7 +1992,7 @@ export class DrawEngine {
       const len = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
       const next: Vec2 = [clean(from[0] + ((to[0] - from[0]) / len) * distance), clean(from[1] + ((to[1] - from[1]) / len) * distance)];
       this.typed = "";
-      if (a.pts.length > 2 && Math.hypot(next[0], next[1]) < 0.5) return this.closeLine();
+      if (a.pts.length > 2 && Math.hypot(next[0], next[1]) < 0.5) return this.finishLine(a, true);
       a.pts.push(next);
       return this.hover();
     }
@@ -1975,6 +2034,7 @@ export class DrawEngine {
 
   private solidObjects(s: Solid, selected: boolean, dim = false): [THREE.Mesh, THREE.LineSegments] {
     if (s.sweepMesh) return this.sweptSolidObjects(s, s.sweepMesh, selected, dim);
+    if (s.open) return this.openPathObjects(s, selected, dim);
     const n = s.pts.length;
     const positions: number[] = [];
     const faces: FaceId[] = [];
@@ -2023,13 +2083,34 @@ export class DrawEngine {
     mesh.userData = { id: s.id, faces };
 
     const edges: Vec3[] = [];
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[j], 0));
-      if (s.height > 0) {
-        edges.push(fromPlane(s, s.pts[i], s.height), fromPlane(s, s.pts[j], s.height));
-        if (!s.soft.includes(i)) edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[i], s.height));
+    for (const e of edgeRefs([s])) {
+      if (s.hiddenEdgeKeys?.includes(e.key)) continue;
+      if (e.curve) {
+        for (let i = 0; i < e.curve.length; i++) edges.push(e.curve[i], e.curve[(i + 1) % e.curve.length]);
+      } else {
+        edges.push(e.a, e.b);
       }
+    }
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge, transparent: dim, opacity: dim ? 0.25 : 1 }),
+    );
+    return [mesh, lines];
+  }
+
+  // An open path (a bare 2-point line, or a lone arc) — no face at all, just
+  // its own edges. The mesh half of the pair is an empty, invisible
+  // placeholder so the rest of the code (pickFace, rebuild, etc.) can keep
+  // treating every solid as a [Mesh, LineSegments] pair uniformly; an open
+  // path just never gets hit by a face raycast, which is correct — see
+  // findEdge()/selectWholeAt() for how it's picked instead.
+  private openPathObjects(s: Solid, selected: boolean, dim: boolean): [THREE.Mesh, THREE.LineSegments] {
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial({ visible: false }));
+    mesh.userData = { id: s.id, faces: [] };
+    const edges: Vec3[] = [];
+    for (let i = 0; i < s.pts.length - 1; i++) {
+      if (s.hiddenEdgeKeys?.includes(`path:${i}`)) continue;
+      edges.push(fromPlane(s, s.pts[i], 0), fromPlane(s, s.pts[i + 1], 0));
     }
     const lines = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
@@ -2349,7 +2430,11 @@ export class DrawEngine {
         if (this.entityPick.withFaces) this.stippleFaces(solid, this.entityPick.faces);
       } else {
         this.stippleFace(solid, this.entityPick.face, COLORS.entity);
-        if (this.entityPick.withBorder) for (const e of edgesOfFace(solid, this.entityPick.face)) this.drawEdgeRef(e, COLORS.entity);
+        if (this.entityPick.withBorder) {
+          for (const e of edgesOfFace(solid, this.entityPick.face)) {
+            if (!solid.hiddenEdgeKeys?.includes(e.key)) this.drawEdgeRef(e, COLORS.entity);
+          }
+        }
       }
     }
   }
@@ -2362,9 +2447,13 @@ export class DrawEngine {
   // of it at once (see the call site in drawOverlay).
   private stippleWholeSolid(solid: Solid) {
     if (solid.sweepMesh) return; // a Follow Me tube has no per-segment face concept yet
-    const faces: FaceId[] = solid.height > 0 ? ["top", "bottom", ...solid.pts.map((_, i) => i)] : ["top"];
-    this.stippleFaces(solid, faces);
-    for (const e of edgeRefs([solid])) this.drawEdgeRef(e, COLORS.entity);
+    if (!solid.open) {
+      const faces: FaceId[] = solid.height > 0 ? ["top", "bottom", ...solid.pts.map((_, i) => i)] : ["top"];
+      this.stippleFaces(solid, faces);
+    }
+    for (const e of edgeRefs([solid])) {
+      if (!solid.hiddenEdgeKeys?.includes(e.key)) this.drawEdgeRef(e, COLORS.entity);
+    }
   }
 
   // Draws a plain edge (2 points) or, for a circle's rim, the whole closed

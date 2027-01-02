@@ -80,6 +80,16 @@ export interface Solid {
   // circle, hiding any one numeric (side-wall) face hides the whole round
   // wall, same convention as push/stipple already treating them as one face.
   hiddenFaces?: FaceId[];
+  // Individual edges hidden — same idea as hiddenFaces, keyed by EdgeRef.key
+  // since an edge has no simpler stable id. "Hiện tất cả" clears these too.
+  hiddenEdgeKeys?: string[];
+  // An OPEN polyline (or single arc) — SketchUp commits a 2-point line, or a
+  // lone arc, as a real edge even though it doesn't enclose a face; our
+  // model otherwise always requires a closed outline to exist at all, so
+  // this is the one exception: `pts` here is NOT closed (no implicit last→
+  // first segment), `height` is always 0, and there's no face to push/
+  // stipple/offset — just the edges themselves. See finishLine() in engine.ts.
+  open?: boolean;
 }
 
 // "top"/"bottom" = the two caps; a number = the side along outline edge i.
@@ -256,7 +266,7 @@ export function faceNormal(s: Solid, face: FaceId): Vec3 {
 
 // Faces of a curve can't be pushed one facet at a time (except a whole circle).
 export function canPush(s: Solid, face: FaceId): boolean {
-  if (s.kind === "sweep") return false; // a Follow Me result isn't a single outline+height face
+  if (s.kind === "sweep" || s.open) return false; // no face to push: a sweep or an open path
   if (typeof face !== "number" || s.kind === "circle") return true;
   return !s.soft.includes(face) && !s.soft.includes((face + 1) % s.pts.length);
 }
@@ -489,6 +499,18 @@ export function snapPoints(solids: Solid[]): SnapPoint[] {
   const out: SnapPoint[] = [{ p: [0, 0, 0], label: "Gốc", rank: 0 }];
   for (const s of solids) {
     if (s.sweepMesh) continue; // a Follow Me tube has no flat-outline snap points
+    if (s.open) {
+      // No wraparound last→first pair, and no "Giữa mặt" — there's no face.
+      const n = s.pts.length;
+      for (let i = 0; i < n; i++) {
+        if (!s.soft.includes(i)) out.push({ p: vertex(s, i, 0), label: "Đỉnh", rank: 0 });
+      }
+      for (let i = 0; i < n - 1; i++) {
+        if (s.soft.includes(i) || s.soft.includes(i + 1)) continue;
+        out.push({ p: fromPlane(s, [(s.pts[i][0] + s.pts[i + 1][0]) / 2, (s.pts[i][1] + s.pts[i + 1][1]) / 2], 0), label: "Trung điểm", rank: 1 });
+      }
+      continue;
+    }
     const levels = s.height > 0 ? [0, s.height] : [0];
     for (const h of levels) {
       s.pts.forEach((pt, i) => {
@@ -526,6 +548,10 @@ export interface EdgeRef {
   a: Vec3;
   b: Vec3;
   faces: FaceId[];
+  // Stable identity for THIS edge within its solid — the only way to record
+  // "this one edge is hidden" (Solid.hiddenEdgeKeys), since an edge has no
+  // simpler id of its own.
+  key: string;
   // Present only for a true circle's rim: the WHOLE closed loop of points
   // (a/b above are just its first two, kept so plain [a,b] consumers still
   // get something reasonable). A circle's border is one continuous curve in
@@ -539,25 +565,36 @@ export function edgeRefs(solids: Solid[]): EdgeRef[] {
   return solids.flatMap((s): EdgeRef[] => {
     if (s.sweepMesh) return [];
     const n = s.pts.length;
+    if (s.open) {
+      // An open polyline (2-point line, or a lone arc) — N-1 segments, no
+      // wraparound last→first edge, and no face at all to tag.
+      return Array.from({ length: Math.max(n - 1, 0) }, (_, i): EdgeRef => ({
+        solidId: s.id,
+        a: vertex(s, i, 0),
+        b: vertex(s, i + 1, 0),
+        faces: [],
+        key: `path:${i}`,
+      }));
+    }
     if (s.circle) {
       const ring = (h: number, face: FaceId): EdgeRef => {
         const curve = s.pts.map((_, i) => vertex(s, i, h));
         const faces: FaceId[] = s.height > 0 ? [face, ...Array.from({ length: n }, (_, i) => i)] : [face];
-        return { solidId: s.id, a: curve[0], b: curve[1] ?? curve[0], faces, curve };
+        return { solidId: s.id, a: curve[0], b: curve[1] ?? curve[0], faces, curve, key: `ring:${face}` };
       };
       return s.height > 0 ? [ring(0, "bottom"), ring(s.height, "top")] : [ring(0, "top")];
     }
     if (s.height <= 0) {
       // A flat, un-pulled outline has just the one "top" face, bordered by
       // its own outline edges.
-      return s.pts.map((_, i): EdgeRef => ({ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["top"] }));
+      return s.pts.map((_, i): EdgeRef => ({ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["top"], key: `top:${i}` }));
     }
     const loops = s.pts.flatMap((_, i): EdgeRef[] => [
-      { solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["bottom", i] },
-      { solidId: s.id, a: vertex(s, i, s.height), b: vertex(s, (i + 1) % n, s.height), faces: ["top", i] },
+      { solidId: s.id, a: vertex(s, i, 0), b: vertex(s, (i + 1) % n, 0), faces: ["bottom", i] as FaceId[], key: `bottom:${i}` },
+      { solidId: s.id, a: vertex(s, i, s.height), b: vertex(s, (i + 1) % n, s.height), faces: ["top", i] as FaceId[], key: `top:${i}` },
     ]);
     const posts = s.pts.flatMap((_, i): EdgeRef[] =>
-      s.soft.includes(i) ? [] : [{ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, i, s.height), faces: [(i - 1 + n) % n, i] }],
+      s.soft.includes(i) ? [] : [{ solidId: s.id, a: vertex(s, i, 0), b: vertex(s, i, s.height), faces: [(i - 1 + n) % n, i], key: `post:${i}` }],
     );
     return [...loops, ...posts];
   });

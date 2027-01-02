@@ -61,6 +61,9 @@ function SizeFields({ solid, engine }: { solid: Solid; engine: DrawEngine }) {
   if (solid.kind === "sweep") {
     return <p className="text-[12.5px] text-text-muted">Khối quét theo đường dẫn (Follow Me) — dùng Di chuyển / Xoay / Xoá, không chỉnh kích thước trực tiếp ở đây.</p>;
   }
+  if (solid.open) {
+    return <p className="text-[12.5px] text-text-muted">Đường viền hở (line/cung chưa khép kín) — không có mặt để đẩy/kéo hay offset, chỉ dùng Di chuyển / Xoay / Xoá.</p>;
+  }
   if (solid.circle) {
     return (
       <>
@@ -282,6 +285,14 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
             Tách nhóm
           </ToolButton>
         </div>
+        {state.groupKind === "component" && (
+          <ToolButton
+            title="Tách Component này khỏi các bản dùng chung hình dạng — từ giờ sửa bản này không ảnh hưởng các bản khác nữa"
+            onClick={() => engine.makeUniqueSelected()}
+          >
+            Làm duy nhất (Make Unique)
+          </ToolButton>
+        )}
         <ToolButton title="Ẩn khối/nhóm đang chọn — dùng “Hiện tất cả” (menu Sửa, hoặc chuột phải vào chỗ trống) để xem lại" onClick={() => engine.hideSelected()}>
           Ẩn
         </ToolButton>
@@ -449,6 +460,9 @@ function ContextMenu({ state, engine }: { state: EngineState; engine: DrawEngine
         <>
           <MenuItem onClick={() => run(() => engine.promoteEntityToWhole())}>Chọn cả khối</MenuItem>
           {state.entityPick?.kind === "face" && <MenuItem onClick={() => run(() => engine.hideEntityFace())}>Ẩn mặt này</MenuItem>}
+          {state.entityPick?.kind === "edge" && (
+            <MenuItem onClick={() => run(() => engine.hideEntityEdge())}>{state.entityPick.curve ? "Ẩn đường tròn này" : "Ẩn cạnh này"}</MenuItem>
+          )}
           <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
         </>
       )}
@@ -463,6 +477,9 @@ function ContextMenu({ state, engine }: { state: EngineState; engine: DrawEngine
             <MenuItem onClick={() => run(() => engine.enterActiveGroupSelected())}>
               Sửa {menu.groupKind === "component" ? "Component" : "nhóm"}
             </MenuItem>
+          )}
+          {menu.target === "group" && menu.groupKind === "component" && (
+            <MenuItem onClick={() => run(() => engine.makeUniqueSelected())}>Làm duy nhất (Make Unique)</MenuItem>
           )}
           {menu.target === "group" && <MenuItem onClick={() => run(() => engine.ungroupSelected())}>Tách nhóm (Explode)</MenuItem>}
           <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
