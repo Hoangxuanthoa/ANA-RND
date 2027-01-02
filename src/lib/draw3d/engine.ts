@@ -159,7 +159,18 @@ const STORAGE_KEY = "ana-ve3d-v1";
 const GROUPS_KEY = "ana-ve3d-groups-v1";
 const SNAP_PX = 11;
 const GRID = 5; // free points land on multiples of 5 mm
-const COLORS = { face: 0xe8d3a9, selected: 0xa9d4f5, edge: 0x4a4034, pick: 0x1d7fd8, preview: 0x1d7fd8, x: 0xd64545, y: 0x2f9e44, z: 0x2b6cd4, entity: 0x0a5fff };
+const COLORS = {
+  face: 0xe8d3a9,
+  selected: 0xa9d4f5,
+  edge: 0x4a4034,
+  pick: 0x1d7fd8,
+  preview: 0x1d7fd8,
+  x: 0xd64545,
+  y: 0x2f9e44,
+  z: 0x2b6cd4,
+  entity: 0x0a5fff, // selected/picked edges — dark blue, matches SketchUp
+  stipple: 0x000000, // selected-face dot grid — black, matches SketchUp (not blue)
+};
 const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
 
 // SketchUp-style per-tool cursor: a small crosshair (the actual click point,
@@ -434,9 +445,35 @@ export class DrawEngine {
     this.replace(next);
   }
 
+  // Scoped to the active Group/Component's own members while editing one in
+  // place, same as real SketchUp (Select All only reaches what's actually
+  // editable right now, not the whole dimmed-out document).
+  private selectionPool(): Solid[] {
+    return this.activeGroup ? this.solids.filter((s) => this.activeGroup!.memberIds.includes(s.id)) : this.solids;
+  }
+
   selectAll() {
-    this.selection = new Set(this.solids.map((s) => s.id));
+    this.selection = new Set(this.selectionPool().map((s) => s.id));
+    this.entityPick = null;
     this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  selectNone() {
+    if (!this.selection.size && !this.entityPick) return;
+    this.selection = new Set();
+    this.entityPick = null;
+    this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  invertSelection() {
+    this.selection = new Set(this.selectionPool().filter((s) => !this.selection.has(s.id)).map((s) => s.id));
+    this.entityPick = null;
+    this.rebuild();
+    this.drawOverlay();
     this.emit();
   }
 
@@ -2408,13 +2445,14 @@ export class DrawEngine {
       const box = boundsOf(members);
       if (box) this.drawBoundingBox(box, COLORS.preview);
     }
-    // A statically-selected whole solid/group (3-click, or a group select) —
-    // not the narrower 1/2-click face/edge pick, and not a live drag preview
-    // — gets the SAME look as picking one face/edge, applied to every face
-    // and edge: stipple everywhere, every edge blue. One consistent
-    // "this is selected" language everywhere, not just the narrower pick.
+    // A statically-selected whole solid (3-click, or a drag-select) — not
+    // the narrower 1/2-click face/edge pick, and not a live drag preview —
+    // gets the SAME look as picking one face/edge: stipple every face,
+    // every edge dark blue. A Group/Component member skips the stipple
+    // (SketchUp never hatches a grouped object's faces, selected or not) —
+    // only its edges/outline show, per anh Henry's reference screenshot.
     if (!a && !this.entityPick) {
-      for (const s of this.chosen()) this.stippleWholeSolid(s);
+      for (const s of this.chosen()) this.stippleWholeSolid(s, !this.groupOf(s.id));
     }
     if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
     if (this.entityPick) {
@@ -2429,7 +2467,7 @@ export class DrawEngine {
         }
         if (this.entityPick.withFaces) this.stippleFaces(solid, this.entityPick.faces);
       } else {
-        this.stippleFace(solid, this.entityPick.face, COLORS.entity);
+        this.stippleFace(solid, this.entityPick.face, COLORS.stipple);
         if (this.entityPick.withBorder) {
           for (const e of edgesOfFace(solid, this.entityPick.face)) {
             if (!solid.hiddenEdgeKeys?.includes(e.key)) this.drawEdgeRef(e, COLORS.entity);
@@ -2439,15 +2477,17 @@ export class DrawEngine {
     }
   }
 
-  // SketchUp's own look for a selected face: a sparse grid of dots across it
-  // (a "stipple"), instead of a solid highlight fill — reused for both a
-  // direct face pick and an edge pick's "+ mặt liền kề" expansion.
-  // Every face stippled, every edge blue — a whole selected solid gets the
-  // exact same treatment a single face/edge pick would, just applied to all
-  // of it at once (see the call site in drawOverlay).
-  private stippleWholeSolid(solid: Solid) {
+  // SketchUp's own look for a selected face: a sparse grid of BLACK dots
+  // across it (a "stipple"), instead of a solid highlight fill — reused for
+  // both a direct face pick and an edge pick's "+ mặt liền kề" expansion.
+  // A whole selected solid gets the exact same per-face stipple, every edge
+  // dark blue — UNLESS it's a member of a Group/Component: SketchUp never
+  // stipples a grouped/componentized object's faces when you select it
+  // (raw/ungrouped geometry only), just its outline, so `withStipple` is
+  // false for those (see the call site in drawOverlay, keyed off groupOf()).
+  private stippleWholeSolid(solid: Solid, withStipple: boolean) {
     if (solid.sweepMesh) return; // a Follow Me tube has no per-segment face concept yet
-    if (!solid.open) {
+    if (withStipple && !solid.open) {
       const faces: FaceId[] = solid.height > 0 ? ["top", "bottom", ...solid.pts.map((_, i) => i)] : ["top"];
       this.stippleFaces(solid, faces);
     }
@@ -2473,7 +2513,7 @@ export class DrawEngine {
       const key = solid.circle && typeof f === "number" ? "side" : String(f);
       if (seen.has(key)) continue;
       seen.add(key);
-      this.stippleFace(solid, f, COLORS.entity);
+      this.stippleFace(solid, f, COLORS.stipple);
     }
   }
 

@@ -401,6 +401,13 @@ function MenuBar({
         <MenuItem onClick={() => run(() => engine?.redo())} disabled={!state?.canRedo} shortcut={describeBinding(state?.shortcuts.redo ?? null)}>
           Làm lại
         </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.selectAll())} shortcut={describeBinding(state?.shortcuts.selectAll ?? null)}>
+          Chọn tất cả
+        </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.selectNone())} disabled={!state?.selection.length}>
+          Bỏ chọn
+        </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.invertSelection())}>Đảo chọn</MenuItem>
         <MenuItem onClick={() => run(() => engine?.unhideAll())} disabled={!state?.hasHidden}>
           Hiện tất cả
         </MenuItem>
