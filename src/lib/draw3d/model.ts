@@ -90,6 +90,16 @@ export interface Solid {
   // first segment), `height` is always 0, and there's no face to push/
   // stipple/offset — just the edges themselves. See finishLine() in engine.ts.
   open?: boolean;
+  // Lát cắt 5, Bước 3: once a vertex/edge/face of this solid has been moved
+  // individually through the mesh ("Xem > Lưới"), it "graduates" from the
+  // outline+height parameterization to raw world-space vertices — same idea
+  // as `sweepMesh` above (pts/height/origin/u/v/n become unused placeholders
+  // once this is set), and the same one-way "detach" `circle`/`regular`
+  // formulas already go through once hand-edited (see detachFromFormula).
+  // `faces[].id` is this solid's own FaceId for that face (top/bottom/side
+  // index), kept for picking/hiding continuity even though the solid is no
+  // longer outline-shaped.
+  freeform?: { vertices: Vec3[]; faces: { verts: number[]; id: FaceId }[] };
 }
 
 // "top"/"bottom" = the two caps; a number = the side along outline edge i.
@@ -211,6 +221,7 @@ export function arcPoints(a: Vec2, b: Vec2, via: Vec2, segments = 24): Vec2[] {
 export const vertex = (s: Solid, i: number, h: number): Vec3 => fromPlane(s, s.pts[i], h);
 
 export function solidVertices(s: Solid): Vec3[] {
+  if (s.freeform) return s.freeform.vertices;
   if (s.sweepMesh) return s.sweepMesh.vertices;
   const levels = s.height > 0 ? [0, s.height] : [0];
   return levels.flatMap((h) => s.pts.map((_, i) => vertex(s, i, h)));
@@ -246,6 +257,7 @@ export const translate = (s: Solid, by: Vec3): Solid => ({
   ...s,
   origin: cleanVec(add(s.origin, by)),
   sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => add(p, by)) } : undefined,
+  freeform: s.freeform ? { ...s.freeform, vertices: s.freeform.vertices.map((p) => add(p, by)) } : undefined,
 });
 
 // Keeps height >= 0 when a cap was pushed past the other one.
@@ -266,7 +278,7 @@ export function faceNormal(s: Solid, face: FaceId): Vec3 {
 
 // Faces of a curve can't be pushed one facet at a time (except a whole circle).
 export function canPush(s: Solid, face: FaceId): boolean {
-  if (s.kind === "sweep" || s.open) return false; // no face to push: a sweep or an open path
+  if (s.kind === "sweep" || s.open || s.freeform) return false; // no face to push: a sweep, an open path, or a freeform-edited solid
   if (typeof face !== "number" || s.kind === "circle") return true;
   return !s.soft.includes(face) && !s.soft.includes((face + 1) % s.pts.length);
 }
@@ -338,6 +350,7 @@ export function rotate90(solids: Solid[], axis: 0 | 1 | 2): Solid[] {
     v: turn(s.v),
     n: turn(s.n),
     sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => add(centre, turn(sub(p, centre)))) } : undefined,
+    freeform: s.freeform ? { ...s.freeform, vertices: s.freeform.vertices.map((p) => add(centre, turn(sub(p, centre)))) } : undefined,
   }));
   const after = boundsOf(turned)!;
   return turned.map((s) => translate(s, [0, 0, box.min[2] - after.min[2]]));
@@ -368,6 +381,9 @@ export function rotateSolidsByAngle(solids: Solid[], centre: Vec3, axis: Vec3, a
     sweepMesh: s.sweepMesh
       ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map((p) => rotateAroundAxis(p, centre, axis, angleDeg)) }
       : undefined,
+    freeform: s.freeform
+      ? { ...s.freeform, vertices: s.freeform.vertices.map((p) => rotateAroundAxis(p, centre, axis, angleDeg)) }
+      : undefined,
   }));
 }
 
@@ -394,6 +410,7 @@ export function mirrorAcrossAxis(solids: Solid[], centre: Vec3, axis: 0 | 1 | 2)
     v: reflectDir(s.v),
     n: reflectDir(s.n),
     sweepMesh: s.sweepMesh ? { ...s.sweepMesh, vertices: s.sweepMesh.vertices.map(reflectPoint) } : undefined,
+    freeform: s.freeform ? { ...s.freeform, vertices: s.freeform.vertices.map(reflectPoint) } : undefined,
   }));
 }
 
@@ -410,6 +427,7 @@ export function scaleSolids(solids: Solid[], centre: Vec3, factor: number): Soli
     regular: s.regular
       ? { ...s.regular, r: clean(s.regular.r * factor), c: [clean(s.regular.c[0] * factor), clean(s.regular.c[1] * factor)] }
       : undefined,
+    freeform: s.freeform ? { ...s.freeform, vertices: s.freeform.vertices.map((p) => cleanVec(add(centre, mul(sub(p, centre), factor)))) } : undefined,
   }));
 }
 
@@ -498,7 +516,7 @@ export interface SnapPoint {
 export function snapPoints(solids: Solid[]): SnapPoint[] {
   const out: SnapPoint[] = [{ p: [0, 0, 0], label: "Gốc", rank: 0 }];
   for (const s of solids) {
-    if (s.sweepMesh) continue; // a Follow Me tube has no flat-outline snap points
+    if (s.sweepMesh || s.freeform) continue; // a Follow Me tube or a freeform-edited solid has no flat-outline snap points
     if (s.open) {
       // No wraparound last→first pair, and no "Giữa mặt" — there's no face.
       const n = s.pts.length;
@@ -563,7 +581,7 @@ export interface EdgeRef {
 
 export function edgeRefs(solids: Solid[]): EdgeRef[] {
   return solids.flatMap((s): EdgeRef[] => {
-    if (s.sweepMesh) return [];
+    if (s.sweepMesh || s.freeform) return [];
     const n = s.pts.length;
     if (s.open) {
       // An open polyline (2-point line, or a lone arc) — N-1 segments, no
@@ -631,7 +649,7 @@ export function entityPointIndices(
   s: Solid,
   target: { kind: "face"; face: FaceId } | { kind: "edge"; a: Vec3; b: Vec3 },
 ): number[] | null {
-  if (s.circle || s.sweepMesh || s.open) return null;
+  if (s.circle || s.sweepMesh || s.open || s.freeform) return null;
   const n = s.pts.length;
   if (target.kind === "face") {
     if (typeof target.face !== "number") return null;
@@ -655,7 +673,7 @@ export function entityPointIndices(
 // manual per-point edit — keeping the old `circle`/`regular` tag around
 // would make a later resize/side-count change silently regenerate the
 // shape from that formula and throw the manual edit away.
-function detachFromFormula(s: Solid): Solid {
+export function detachFromFormula(s: Solid): Solid {
   return s.circle || s.regular ? { ...s, kind: "poly", circle: undefined, regular: undefined } : s;
 }
 

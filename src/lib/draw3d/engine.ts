@@ -55,7 +55,7 @@ import {
   type Vec3,
 } from "./model";
 import { loadLang, saveLang, type Lang } from "./i18n";
-import { buildMeshDoc, type MeshDoc } from "./mesh";
+import { applyMeshMove, buildMeshDoc, type MeshDoc } from "./mesh";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
 export type Tool =
@@ -159,7 +159,15 @@ type Action =
   // `indices` live in.
   | { kind: "moveEntity"; solidId: string; indices: number[]; plane: Plane; base: Vec2; to: Vec2; axis: 0 | 1 | null }
   | { kind: "rotateEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; angle: number }
-  | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number };
+  | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number }
+  // Lát cắt 5, Bước 3: real, free 3D move of whichever mesh vertex/edge/face
+  // is picked while "Xem > Lưới" is on — `vertexIndices` are MeshDoc vertex
+  // indices (see meshPickVertexIndices), `solidIds` the solids they came
+  // from (precomputed once at begin(), just to know which originals to hide
+  // while dragging — see rebuild()). Unlike `moveEntity` above (limited to
+  // 1 solid's own footprint plane), this moves freely in world space, same
+  // 3-axis arrow-key lock as whole-solid `move`.
+  | { kind: "meshMove"; solidIds: string[]; vertexIndices: number[]; base: Vec3; to: Vec3; axis: 0 | 1 | 2 | null };
 
 // A single face or edge picked out on its own — SketchUp's own click scheme
 // for ungrouped geometry: 1 click = just that face/edge, 2 clicks = it plus
@@ -918,7 +926,10 @@ export class DrawEngine {
   }
 
   private hintTextBase(): string {
-    if (this.showMeshPreview) return this.meshPreviewHint();
+    // While mesh preview is on, Move is special — it's the one tool that
+    // really edits through it (see meshMove); every other tool keeps the
+    // Bước 1 view-only description.
+    if (this.showMeshPreview && this.tool !== "move") return this.meshPreviewHint();
     const a = this.action;
     switch (this.tool) {
       case "select":
@@ -1019,6 +1030,19 @@ export class DrawEngine {
             )
           : this.tr("Bấm vào một mặt để kéo dày / đẩy vào.", "Click a face to pull it out / push it in.");
       case "move":
+        if (this.showMeshPreview) {
+          if (a?.kind === "meshMove")
+            return this.tr(
+              `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục.`,
+              `Click the destination, or type the distance + Enter. Arrow keys → ← ↑ lock an axis.`,
+            );
+          return this.meshPick
+            ? this.tr(
+                "Bấm rồi kéo để di chuyển thật đỉnh/cạnh/mặt này trong không gian 3D (mặt/cạnh liên quan biến dạng theo).",
+                "Click then drag to really move this vertex/edge/face in 3D space (neighbouring faces/edges deform with it).",
+              )
+            : this.tr("Đưa chuột tới gần một đỉnh/cạnh/mặt rồi bấm để di chuyển.", "Move the mouse near a vertex/edge/face, then click to move it.");
+        }
         if (a?.kind === "moveEntity")
           return this.tr(
             `Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên. Mũi tên → ↑ khoá theo trục 1 (đỏ) / trục 2 (xanh lá) của mặt phẳng đáy.`,
@@ -1149,6 +1173,7 @@ export class DrawEngine {
     if (a.kind === "moveEntity") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(Math.hypot(a.to[0] - a.base[0], a.to[1] - a.base[1]))];
     if (a.kind === "rotateEntity") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
     if (a.kind === "scaleEntity") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
+    if (a.kind === "meshMove") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.base)))];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
     return [this.tr("Chiều dài đoạn (mm)", "Segment length (mm)"), to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
   }
@@ -1481,6 +1506,14 @@ export class DrawEngine {
     return index >= 0 ? { kind: "face", index } : null;
   }
 
+  // The MeshDoc vertex indices a mesh pick (vertex/edge/face) stands for —
+  // 1 for a vertex, 2 for an edge, N for a face's own loop.
+  private meshPickVertexIndices(pick: { kind: "vertex" | "edge" | "face"; index: number }, doc: MeshDoc): number[] {
+    if (pick.kind === "vertex") return [pick.index];
+    if (pick.kind === "edge") return [...doc.edges[pick.index]];
+    return doc.faces[pick.index].verts;
+  }
+
   private isHidden(s: Solid): boolean {
     return !!(s.hidden || s.hiddenFaces?.length || s.hiddenEdgeKeys?.length);
   }
@@ -1774,6 +1807,23 @@ export class DrawEngine {
       }
       this.action = { kind: "push", id: hit.solid.id, face: hit.face, from: hit.point, normal, d: 0, downY: this.pointer.y };
     } else if (this.tool === "move") {
+      // "Xem > Lưới" is on: Move now edits whatever vertex/edge/face is
+      // currently under the cursor, for real — see applyMeshMove. Takes
+      // priority over the older per-entity flow below, which isn't tied to
+      // this at all (it only reacts to an `entityPick` made via Chọn).
+      if (this.showMeshPreview) {
+        if (!this.meshPick) return;
+        const doc = this.meshDoc();
+        const vertexIndices = this.meshPickVertexIndices(this.meshPick, doc);
+        const solidIds = [...new Set(vertexIndices.flatMap((vi) => doc.vertexSources[vi]?.map((src) => src.solidId) ?? []))];
+        const base = doc.vertices[vertexIndices[0]];
+        if (!solidIds.length || !base) return;
+        this.action = { kind: "meshMove", solidIds, vertexIndices, base, to: base, axis: null };
+        this.rebuild();
+        this.hover();
+        this.emit();
+        return;
+      }
       // Picked the top/bottom cap: there's no independent per-vertex height
       // in this model (both rings share one flat `pts`+`height`), so the
       // only thing "moving" that face can mean is pushing it along its own
@@ -1869,7 +1919,9 @@ export class DrawEngine {
       this.rebuild();
     } else if (this.tool === "offset") {
       const hit = this.pickFace();
-      if (!hit) return;
+      // A freeform-edited solid's pts/u/v/n are stale placeholders (see
+      // Solid.freeform) — no real outline left to offset.
+      if (!hit || hit.solid.freeform) return;
       // Always offsets the solid's OWN outline (its base plane), regardless
       // of which face/height was clicked — Offset is about the footprint.
       const plane: Plane = { origin: hit.solid.origin, u: hit.solid.u, v: hit.solid.v, n: hit.solid.n };
@@ -2049,6 +2101,20 @@ export class DrawEngine {
       const found = this.pointOnPlane(a.plane);
       if (found) a.factor = clean(Math.max(Math.hypot(found.q[0] - a.centre[0], found.q[1] - a.centre[1]) / a.d0, 0.02));
       this.lastSnap = found?.snap ?? null;
+    } else if (a.kind === "meshMove") {
+      // Same free-3D-move logic as whole-solid `move` above, just skipping
+      // the solids being edited (instead of whole-solid ids) when snapping.
+      const snap = this.findSnap(new Set(a.solidIds));
+      if (a.axis !== null) {
+        const dir: Vec3 = [0, 0, 0];
+        dir[a.axis] = 1;
+        const t = snap ? dot(sub(snap.p, a.base), dir) : this.rayOnLine(a.base, dir);
+        if (t !== null) a.to = add(a.base, mul(dir, snap ? clean(t) : Math.round(t)));
+      } else {
+        const free = snap?.p ?? this.rayOnPlane(a.base, [0, 0, 1]) ?? this.rayOnPlane(a.base, arr(this.camera.getWorldDirection(new THREE.Vector3())));
+        if (free) a.to = snap ? free : add(a.base, sub(free, a.base).map((x) => Math.round(x / GRID) * GRID) as Vec3);
+      }
+      this.lastSnap = snap;
     } else {
       const snap = this.findSnap();
       const free = snap?.p ?? this.rayOnPlane(a.from, [0, 0, 1]) ?? this.rayOnPlane(a.from, arr(this.camera.getWorldDirection(new THREE.Vector3())));
@@ -2221,6 +2287,27 @@ export class DrawEngine {
           this.finish(t);
         });
       } else this.rebuild();
+    } else if (a.kind === "meshMove") {
+      let by = sub(a.to, a.base);
+      if (numbers.length) {
+        let dir = unit(by);
+        if (a.axis !== null && length(by) < 0.5) {
+          dir = [0, 0, 0];
+          dir[a.axis] = 1;
+        }
+        by = mul(dir, numbers[0]);
+      }
+      if (length(by) > 0.05) {
+        // No syncComponentEdit here (see meshMove's own comment) — freeform
+        // vertices are absolute world coordinates, with no local (u,v,n)
+        // frame left to replay the same edit onto a sibling instance sitting
+        // somewhere else/rotated differently.
+        this.commit(applyMeshMove(this.meshDoc(), a.vertexIndices, by, this.solids));
+        this.allowRetype((t) => {
+          this.action = a;
+          this.finish(t);
+        });
+      } else this.rebuild();
     } else {
       // Tape measure: a read-only distance reading, nothing to commit.
       this.rebuild();
@@ -2300,7 +2387,13 @@ export class DrawEngine {
       return this.finishLine(a, false);
     }
     const hidOriginals =
-      a?.kind === "move" || a?.kind === "rotate" || a?.kind === "scale" || a?.kind === "moveEntity" || a?.kind === "rotateEntity" || a?.kind === "scaleEntity";
+      a?.kind === "move" ||
+      a?.kind === "rotate" ||
+      a?.kind === "scale" ||
+      a?.kind === "moveEntity" ||
+      a?.kind === "rotateEntity" ||
+      a?.kind === "scaleEntity" ||
+      a?.kind === "meshMove";
     this.action = null;
     this.typed = "";
     if (hidOriginals) this.rebuild();
@@ -2367,6 +2460,14 @@ export class DrawEngine {
     if (!mod && this.action?.kind === "moveEntity" && e.key.startsWith("Arrow")) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowUp: 1 } as const)[e.key as "ArrowRight"];
+      this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
+      return this.hover();
+    }
+    // A real mesh-vertex move (Lát cắt 5, Bước 3) is free in world space —
+    // full 3-axis lock, same scheme as whole-solid `move` above.
+    if (!mod && this.action?.kind === "meshMove" && e.key.startsWith("Arrow")) {
+      e.preventDefault();
+      const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
       this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
       return this.hover();
     }
@@ -2483,6 +2584,7 @@ export class DrawEngine {
   }
 
   private solidObjects(s: Solid, selected: boolean, dim = false): [THREE.Mesh, THREE.LineSegments] {
+    if (s.freeform) return this.freeformSolidObjects(s, selected, dim);
     if (s.sweepMesh) return this.sweptSolidObjects(s, s.sweepMesh, selected, dim);
     if (s.open) return this.openPathObjects(s, selected, dim);
     const n = s.pts.length;
@@ -2600,6 +2702,42 @@ export class DrawEngine {
     return [mesh, lines];
   }
 
+  // Lát cắt 5, Bước 3: once a solid has `freeform` (a vertex/edge/face of it
+  // was moved individually through the mesh — see applyMeshMove), this is
+  // what actually renders it — its faces are no longer flat-outline+height,
+  // so each face (possibly a non-planar quad, once one of its 4 corners has
+  // moved independently) is fan-triangulated, same approach as the mesh-
+  // preview face highlight in drawOverlay().
+  private freeformSolidObjects(s: Solid, selected: boolean, dim = false): [THREE.Mesh, THREE.LineSegments] {
+    const { vertices, faces } = s.freeform!;
+    const positions: number[] = [];
+    const triFaces: FaceId[] = [];
+    for (const f of faces) {
+      for (let i = 1; i + 1 < f.verts.length; i++) {
+        positions.push(...vertices[f.verts[0]], ...vertices[f.verts[i]], ...vertices[f.verts[i + 1]]);
+        triFaces.push(f.id);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(
+      geometry,
+      new THREE.MeshLambertMaterial({ color: selected ? COLORS.selected : COLORS.face, side: THREE.DoubleSide, transparent: dim, opacity: dim ? 0.25 : 1 }),
+    );
+    mesh.userData = { id: s.id, faces: triFaces };
+
+    const edges: Vec3[] = [];
+    for (const f of faces) {
+      for (let i = 0; i < f.verts.length; i++) edges.push(vertices[f.verts[i]], vertices[f.verts[(i + 1) % f.verts.length]]);
+    }
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge, transparent: dim, opacity: dim ? 0.25 : 1 }),
+    );
+    return [mesh, lines];
+  }
+
   private rebuild() {
     this.clearGroup(this.solidLayer);
     // While moving (not copying), rotating, or scaling, the originals are
@@ -2610,7 +2748,9 @@ export class DrawEngine {
         ? new Set(a.ids)
         : a?.kind === "moveEntity" || a?.kind === "rotateEntity" || a?.kind === "scaleEntity"
           ? new Set([a.solidId])
-          : null;
+          : a?.kind === "meshMove"
+            ? new Set(a.solidIds)
+            : null;
     for (const s of this.solids) {
       if (s.hidden || hidden?.has(s.id)) continue;
       // Editing a Group/Component in place: everything outside it dims, so
@@ -2867,6 +3007,17 @@ export class DrawEngine {
       this.rebuild();
       const solid = this.solids.find((s) => s.id === a.solidId);
       if (solid) this.overlay.add(...this.solidObjects(scaleEntityPoints(solid, a.indices, a.centre, a.factor), true));
+    }
+    if (a?.kind === "meshMove") {
+      this.rebuild();
+      const moved = applyMeshMove(this.meshDoc(), a.vertexIndices, sub(a.to, a.base), this.solids);
+      for (const id of a.solidIds) {
+        const s = moved.find((m) => m.id === id);
+        if (s) this.overlay.add(...this.solidObjects(s, true));
+      }
+      const color = a.axis === null ? COLORS.preview : [COLORS.x, COLORS.y, COLORS.z][a.axis];
+      this.overlay.add(this.makeLine([a.base, a.to], color, true));
+      if (a.axis !== null) this.tipEl.textContent = this.tr(AXIS_NAMES_VI[a.axis], AXIS_NAMES_EN[a.axis]);
     }
     if (a?.kind === "tape") {
       this.overlay.add(this.makeLine([a.from, a.to], COLORS.pick, true));

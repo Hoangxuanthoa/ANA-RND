@@ -81,6 +81,17 @@ function SizeFields({ solid, engine, lang }: { solid: Solid; engine: DrawEngine;
       </p>
     );
   }
+  if (solid.freeform) {
+    return (
+      <p className="text-[12.5px] text-text-muted">
+        {tr(
+          lang,
+          "Đã sửa riêng từng đỉnh qua Lưới — dùng Di chuyển / Xoay / Phóng to / Xoá cho cả khối, không có kích thước đơn để chỉnh ở đây nữa.",
+          "Individually edited via the mesh — use Move / Rotate / Scale / Delete for the whole block, there's no single size to edit here anymore.",
+        )}
+      </p>
+    );
+  }
   if (solid.circle) {
     return (
       <>

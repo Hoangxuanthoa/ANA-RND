@@ -1,12 +1,15 @@
-// Lát cắt 5, Bước 1: a shared vertex/edge/face mesh DERIVED from the existing
-// `Solid[]` — read-only, for trying out "pick a vertex/edge/face, whichever
-// is nearest the cursor" the way SketchUp actually represents geometry
-// (entities sharing corners), instead of each Solid being its own rigid
-// block. Does NOT replace `Solid[]` as the stored model yet — see the
-// "Xem lưới (thử nghiệm)" toggle in engine.ts, which only highlights what
-// pickMeshEntity finds, never edits anything. The real per-vertex editing
-// (Bước 3+) is separate future work, once this step is confirmed correct.
-import { type FaceId, type Solid, type Vec3, vertex } from "./model";
+// Lát cắt 5: a shared vertex/edge/face mesh DERIVED from the existing
+// `Solid[]` — for "pick a vertex/edge/face, whichever is nearest the
+// cursor" the way SketchUp actually represents geometry (entities sharing
+// corners), instead of each Solid being its own rigid block. Does NOT
+// replace `Solid[]` as the stored model — see the "Xem lưới (thử nghiệm)"
+// toggle in engine.ts. Bước 1 was view-only (pickMeshEntity + highlight);
+// Bước 3 (`applyMeshMove`) makes it real — a solid whose vertex/edge/face
+// gets moved this way "graduates" to `Solid.freeform` (see its own comment
+// in model.ts), losing the outline+height parameterization for just that
+// one solid, same one-way "detach" `detachFromFormula` already does for a
+// hand-edited circle/regular shape.
+import { add, detachFromFormula, type FaceId, type Solid, type Vec3, vertex } from "./model";
 
 export interface MeshFace {
   verts: number[]; // CCW loop of vertex indices, already in world space
@@ -14,16 +17,50 @@ export interface MeshFace {
   face: FaceId;
 }
 
+// Which solid(s) a merged mesh vertex came from, and at which index into
+// THAT solid's own `freeform.vertices` (or where it WOULD land there, via
+// seedFreeform, if it isn't freeform yet) — exactly what applyMeshMove
+// needs to write an edit back into the right solid(s).
+export interface MeshVertexSource {
+  solidId: string;
+  freeformIndex: number;
+}
+
 export interface MeshDoc {
   vertices: Vec3[];
+  vertexSources: MeshVertexSource[][]; // parallel to `vertices`
   edges: [number, number][];
   faces: MeshFace[];
 }
 
 const EPS = 1e-3;
 
+// The one true layout of a solid's own vertices/faces, in world space —
+// used both to seed `Solid.freeform` the first time one of its entities is
+// mesh-moved, and (for a solid that ISN'T freeform yet) by buildMeshDoc to
+// know "this merged vertex is this solid's point i" — the two must always
+// agree on indices, so they go through this single function.
+export function seedFreeform(s: Solid): NonNullable<Solid["freeform"]> {
+  const n = s.pts.length;
+  const vertices: Vec3[] = [];
+  const faces: { verts: number[]; id: FaceId }[] = [];
+  const top = s.pts.map((_, i) => vertices.push(vertex(s, i, s.height)) - 1);
+  const bottom = s.height > 0 ? s.pts.map((_, i) => vertices.push(vertex(s, i, 0)) - 1) : top;
+
+  faces.push({ verts: [...top], id: "top" });
+  if (s.height > 0) {
+    faces.push({ verts: [...bottom].reverse(), id: "bottom" });
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      faces.push({ verts: [bottom[i], bottom[j], top[j], top[i]], id: i });
+    }
+  }
+  return { vertices, faces };
+}
+
 export function buildMeshDoc(solids: Solid[]): MeshDoc {
   const vertices: Vec3[] = [];
+  const vertexSources: MeshVertexSource[][] = [];
   const edgeKeys = new Map<string, [number, number]>();
   const faces: MeshFace[] = [];
 
@@ -36,6 +73,7 @@ export function buildMeshDoc(solids: Solid[]): MeshDoc {
       if (Math.abs(v[0] - p[0]) < EPS && Math.abs(v[1] - p[1]) < EPS && Math.abs(v[2] - p[2]) < EPS) return i;
     }
     vertices.push(p);
+    vertexSources.push([]);
     return vertices.length - 1;
   };
   const addEdge = (a: number, b: number) => {
@@ -44,35 +82,45 @@ export function buildMeshDoc(solids: Solid[]): MeshDoc {
     if (!edgeKeys.has(key)) edgeKeys.set(key, a < b ? [a, b] : [b, a]);
   };
 
-  // Scoped out for Bước 1 (view-only demo): sweeps (Follow Me) and open
-  // paths have no closed outline to build side walls/caps from the same
-  // way, and a hidden solid shouldn't be pickable at all — same exclusions
-  // `buildMeshDoc`'s caller (the preview tool) would hit anyway via
-  // findSnap/pickFace. Revisit if the real Bước 3+ rewrite needs them too.
+  // Scoped out: sweeps (Follow Me) and open paths have no closed outline to
+  // build side walls/caps from the same way, and a hidden solid shouldn't be
+  // pickable at all — same exclusions the preview tool would hit anyway via
+  // findSnap/pickFace.
   for (const s of solids) {
     if (s.hidden || s.sweepMesh || s.open) continue;
-    const n = s.pts.length;
-    if (n < 3) continue;
-    // Matches solidObjects()'s own cap convention exactly: "top" (at
-    // z = s.height) always exists, even for a flat (height 0) solid — it's
-    // the ONLY cap then, since "bottom" is only created once there's a
-    // height to separate it from "top" (see the `tri("bottom", ...)` call
-    // there, gated the same way).
-    const top = s.pts.map((_, i) => addVertex(vertex(s, i, s.height)));
-    const bottom = s.height > 0 ? s.pts.map((_, i) => addVertex(vertex(s, i, 0))) : top;
-
-    faces.push({ verts: [...top], solidId: s.id, face: "top" });
-    if (s.height > 0) faces.push({ verts: [...bottom].reverse(), solidId: s.id, face: "bottom" });
-
-    for (let i = 0; i < n; i++) {
-      const j = (i + 1) % n;
-      addEdge(bottom[i], bottom[j]);
-      if (s.height > 0) {
-        addEdge(top[i], top[j]);
-        addEdge(bottom[i], top[i]);
-        faces.push({ verts: [bottom[i], bottom[j], top[j], top[i]], solidId: s.id, face: i });
-      }
+    if (s.pts.length < 3) continue;
+    const local = s.freeform ?? seedFreeform(s);
+    const localToGlobal = local.vertices.map((p) => addVertex(p));
+    local.vertices.forEach((_, i) => vertexSources[localToGlobal[i]].push({ solidId: s.id, freeformIndex: i }));
+    for (const f of local.faces) {
+      const globalVerts = f.verts.map((i) => localToGlobal[i]);
+      faces.push({ verts: globalVerts, solidId: s.id, face: f.id });
+      for (let k = 0; k < globalVerts.length; k++) addEdge(globalVerts[k], globalVerts[(k + 1) % globalVerts.length]);
     }
   }
-  return { vertices, edges: [...edgeKeys.values()], faces };
+  return { vertices, vertexSources, edges: [...edgeKeys.values()], faces };
+}
+
+// Lát cắt 5, Bước 3: moves every merged vertex in `vertexIndices` by
+// `delta` (world space) — for each solid that contributes one of them,
+// seeds `freeform` first if it isn't there yet (detaching any circle/
+// regular formula, same as a manual outline edit already does), then
+// offsets just its own corresponding vertex/vertices. Solids with none of
+// the picked vertices come back unchanged.
+export function applyMeshMove(doc: MeshDoc, vertexIndices: number[], delta: Vec3, solids: Solid[]): Solid[] {
+  const bySolid = new Map<string, Set<number>>();
+  for (const vi of vertexIndices) {
+    for (const src of doc.vertexSources[vi] ?? []) {
+      if (!bySolid.has(src.solidId)) bySolid.set(src.solidId, new Set());
+      bySolid.get(src.solidId)!.add(src.freeformIndex);
+    }
+  }
+  if (!bySolid.size) return solids;
+  return solids.map((s) => {
+    const indices = bySolid.get(s.id);
+    if (!indices) return s;
+    const freeform = s.freeform ?? seedFreeform(s);
+    const vertices = freeform.vertices.map((p, i) => (indices.has(i) ? add(p, delta) : p));
+    return detachFromFormula({ ...s, freeform: { vertices, faces: freeform.faces } });
+  });
 }
