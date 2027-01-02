@@ -267,6 +267,9 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
             Tách nhóm
           </ToolButton>
         </div>
+        <ToolButton title="Ẩn khối/nhóm đang chọn — dùng “Hiện tất cả” (menu Sửa, hoặc chuột phải vào chỗ trống) để xem lại" onClick={() => engine.hideSelected()}>
+          Ẩn
+        </ToolButton>
       </Section>
       <MirrorSection engine={engine} />
       <ArraySection engine={engine} />
@@ -372,6 +375,9 @@ function MenuBar({
         <MenuItem onClick={() => run(() => engine?.redo())} disabled={!state?.canRedo} shortcut={describeBinding(state?.shortcuts.redo ?? null)}>
           Làm lại
         </MenuItem>
+        <MenuItem onClick={() => run(() => engine?.unhideAll())} disabled={!state?.hasHidden}>
+          Hiện tất cả
+        </MenuItem>
       </MenuEntry>
       <MenuEntry label="Camera" open={open === "camera"} onOpen={() => setOpen(open === "camera" ? null : "camera")} onHoverSwitch={() => open && setOpen("camera")}>
         <MenuItem onClick={() => run(() => engine?.setView("iso"))} shortcut={describeBinding(state?.shortcuts.viewIso ?? null)}>
@@ -412,6 +418,65 @@ function ContextBar({ state, engine }: { state: EngineState | null; engine: Draw
         <ToolButton active={state.copy} onClick={() => engine?.toggleCopy()}>
           Sao chép <span className="text-[10.5px] font-medium text-text-faint">Ctrl</span>
         </ToolButton>
+      )}
+    </div>
+  );
+}
+
+// SketchUp-style right-click menu — which commands show depends on what's
+// currently picked (engine.contextMenu.target, set in handleContextMenu):
+// a bare face/edge pick only offers view commands (our model can't
+// edit/hide just one face/edge yet), a whole solid or group offers the
+// usual Erase/Hide/Group commands, and empty space offers the drawing-wide
+// ones (Select All, Unhide All, Zoom Extents).
+function ContextMenu({ state, engine }: { state: EngineState; engine: DrawEngine }) {
+  const menu = state.contextMenu;
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) engine.closeContextMenu();
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [menu, engine]);
+
+  if (!menu) return null;
+  const run = (fn: () => void) => {
+    fn();
+    engine.closeContextMenu();
+  };
+
+  return (
+    <div
+      ref={ref}
+      style={{ left: menu.x, top: menu.y }}
+      onContextMenu={(e) => e.preventDefault()}
+      className="absolute z-40 min-w-[200px] rounded-lg border border-line bg-surface py-1 shadow-lg"
+    >
+      {menu.target === "entity" && (
+        <>
+          <MenuItem onClick={() => run(() => engine.promoteEntityToWhole())}>Chọn cả khối</MenuItem>
+          <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
+        </>
+      )}
+      {(menu.target === "whole" || menu.target === "group") && (
+        <>
+          <MenuItem onClick={() => run(() => engine.removeSelected())}>Xoá</MenuItem>
+          <MenuItem onClick={() => run(() => engine.hideSelected())}>Ẩn</MenuItem>
+          {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.duplicateSelected())}>Nhân bản</MenuItem>}
+          {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.groupSelected())}>Tạo nhóm / Component</MenuItem>}
+          {menu.target === "group" && <MenuItem onClick={() => run(() => engine.ungroupSelected())}>Tách nhóm (Explode)</MenuItem>}
+          <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
+        </>
+      )}
+      {menu.target === "empty" && (
+        <>
+          <MenuItem onClick={() => run(() => engine.selectAll())}>Chọn tất cả</MenuItem>
+          {menu.hasHidden && <MenuItem onClick={() => run(() => engine.unhideAll())}>Hiện tất cả</MenuItem>}
+          <MenuItem onClick={() => run(() => engine.zoomExtents())}>Xem hết bản vẽ</MenuItem>
+        </>
       )}
     </div>
   );
@@ -470,7 +535,9 @@ export default function DrawPage() {
 
       <div className="flex min-h-0 flex-1">
         {state && <ToolRail tool={state.tool} shortcuts={state.shortcuts} visibility={toolVisibility} onSelect={(t) => engine?.setTool(t)} />}
-        <div ref={host} className="relative min-w-0 flex-1 cursor-crosshair overflow-hidden" />
+        <div ref={host} className="relative min-w-0 flex-1 cursor-crosshair overflow-hidden">
+          {state && engine && <ContextMenu state={state} engine={engine} />}
+        </div>
         {showPanel && (
           <aside className="w-[270px] flex-shrink-0 overflow-y-auto border-l border-line bg-surface">
             {state && engine && <SidePanel state={state} engine={engine} />}

@@ -103,6 +103,19 @@ export interface EngineState {
   groupName: string | null;
   canGroup: boolean;
   canUngroup: boolean;
+  hasHidden: boolean;
+  contextMenu: ContextMenuState | null;
+}
+
+// What to show in the right-click menu and where — built once, when the menu
+// opens (see handleContextMenu); the menu itself (React, in page.tsx) just
+// reads this and calls the matching engine command.
+export interface ContextMenuState {
+  x: number;
+  y: number;
+  target: "empty" | "entity" | "whole" | "group";
+  groupName: string | null;
+  hasHidden: boolean;
 }
 
 interface Snap {
@@ -203,6 +216,13 @@ export class DrawEngine {
   private copyMode = false;
   private ctrlAlone = false;
   private ctrlDown = false;
+  // Draw tools only: locks the plane a new shape starts on to a fixed world
+  // axis (0=X, 1=Y, 2=Z — same numbering as Move's arrow-key axis lock), so a
+  // shape can be started floating in space instead of needing an existing
+  // face/ground to click on first. Null = normal behaviour (pick a face, or
+  // the ground).
+  private lockedPlaneAxis: 0 | 1 | 2 | null = null;
+  private contextMenuState: ContextMenuState | null = null;
   private counter = 1;
   private shortcuts: ShortcutMap = loadShortcuts();
   private polygonSideCount = 6;
@@ -265,7 +285,7 @@ export class DrawEngine {
     el.addEventListener("pointermove", this.handleMove);
     el.addEventListener("pointerup", this.handleUp);
     el.addEventListener("pointerleave", this.handleLeave);
-    el.addEventListener("contextmenu", this.preventMenu);
+    el.addEventListener("contextmenu", this.handleContextMenu);
     window.addEventListener("keydown", this.handleKey);
     window.addEventListener("keyup", this.handleKeyUp);
 
@@ -317,12 +337,14 @@ export class DrawEngine {
     this.redoWith = null;
     this.entityPick = null;
     this.clickCount = 0;
+    this.lockedPlaneAxis = null;
+    this.contextMenuState = null;
     this.drawOverlay();
     this.emit();
   }
 
   setView(view: ViewName) {
-    const box = boundsOf(this.solids);
+    const box = boundsOf(this.solids.filter((s) => !s.hidden));
     const centre = box ? vec(mul(add(box.min, box.max), 0.5)) : new THREE.Vector3(0, 0, 150);
     const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 : 600, 150);
     const distance = (radius / Math.sin((this.camera.fov * Math.PI) / 360)) * Math.max(1, 1 / this.camera.aspect) * 1.1;
@@ -336,7 +358,7 @@ export class DrawEngine {
   // orientation to one of the 4 named views) and just refits distance/target
   // to the drawing's bounds — SketchUp's "Zoom Extents".
   zoomExtents() {
-    const box = boundsOf(this.solids);
+    const box = boundsOf(this.solids.filter((s) => !s.hidden));
     const centre = box ? vec(mul(add(box.min, box.max), 0.5)) : new THREE.Vector3(0, 0, 150);
     const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 : 600, 150);
     const distance = (radius / Math.sin((this.camera.fov * Math.PI) / 360)) * Math.max(1, 1 / this.camera.aspect) * 1.1;
@@ -639,6 +661,8 @@ export class DrawEngine {
       groupName: fullGroup?.name ?? null,
       canGroup: ids.length > 0,
       canUngroup: this.groups.some((g) => g.memberIds.some((id) => this.selection.has(id))),
+      hasHidden: this.solids.some((s) => s.hidden),
+      contextMenu: this.contextMenuState,
     });
   }
 
@@ -659,19 +683,21 @@ export class DrawEngine {
       case "eraser":
         return "Bấm vào một khối để xoá ngay (không cần chọn trước).";
       case "rect":
-        return a ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter." : "Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối).";
+        return a
+          ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter."
+          : `Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "circle":
-        return a ? "Bấm để chốt, hoặc gõ bán kính rồi Enter." : "Bấm tâm hình tròn.";
+        return a ? "Bấm để chốt, hoặc gõ bán kính rồi Enter." : `Bấm tâm hình tròn. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "polygon":
         return a
           ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cạnh,bán kính”, vd 8,150).`
-          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải, hoặc gõ trước khi chốt).`;
+          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (đổi số cạnh ở bảng bên phải, hoặc gõ trước khi chốt). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "star":
         return a
           ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cánh,bán kính”, vd 8,150).`
-          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải, hoặc gõ trước khi chốt).`;
+          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (đổi số cánh ở bảng bên phải, hoặc gõ trước khi chốt). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
       case "line":
-        if (!a) return "Bấm điểm đầu của đường viền.";
+        if (!a) return `Bấm điểm đầu của đường viền. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
         if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
         return `${this.arcMode ? "Đang vẽ CUNG: bấm điểm cuối của cung." : "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter."} A = đổi thẳng/cung. Bấm lại điểm đầu (hoặc Enter) để khép hình.`;
       case "push":
@@ -683,7 +709,8 @@ export class DrawEngine {
           ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
           : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
       case "rotate":
-        return a ? "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter." : "Bấm tâm xoay (trên sàn hoặc trên một mặt).";
+        if (!a) return "Bấm tâm xoay (trên sàn hoặc trên một mặt).";
+        return `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`;
       case "scale":
         return a ? "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter." : "Bấm vào một khối để bắt đầu phóng to/thu nhỏ quanh tâm của nó.";
       case "offset":
@@ -746,7 +773,7 @@ export class DrawEngine {
 
   // The corner / midpoint / edge under the cursor, ignoring `skip`ped solids.
   private findSnap(skip?: Set<string>): Snap | null {
-    const solids = skip ? this.solids.filter((s) => !skip.has(s.id)) : this.solids;
+    const solids = this.solids.filter((s) => !s.hidden && !skip?.has(s.id));
     const { x, y } = this.pointer;
     const near = snapPoints(solids)
       .map((c) => {
@@ -790,8 +817,29 @@ export class DrawEngine {
     return (b * dot(d, w) - dot(dir, w)) / denom;
   }
 
-  // Where a new shape starts: a snapped point, a face, or the ground.
+  // Vietnamese label for the current drawing-plane lock (see lockedPlaneAxis).
+  private planeLockLabel(): string {
+    if (this.lockedPlaneAxis === null) return "không khoá";
+    return ["mặt đứng ⟂ trục X (đỏ)", "mặt đứng ⟂ trục Y (xanh lá)", "mặt đất, trục Z (xanh dương)"][this.lockedPlaneAxis];
+  }
+
+  // Where a new shape starts: a snapped point, a face, or the ground — UNLESS
+  // a plane lock is active (arrow keys, see handleKey), in which case a shape
+  // can start floating in space on that fixed-orientation plane instead,
+  // without needing an existing face to click on.
   private startPoint(): { plane: Plane; point: Vec3 } | null {
+    if (this.lockedPlaneAxis !== null) {
+      const normal: Vec3 = [0, 0, 0];
+      normal[this.lockedPlaneAxis] = 1;
+      const snap = this.findSnap();
+      const hit = snap?.p ?? this.rayOnPlane([0, 0, 0], normal);
+      if (!hit) return null;
+      if (snap) return { plane: planeFrom(hit, normal), point: hit };
+      const base = planeFrom([0, 0, 0], normal);
+      const q = toPlane(base, hit);
+      const point = fromPlane(base, [Math.round(q[0] / GRID) * GRID, Math.round(q[1] / GRID) * GRID]);
+      return { plane: planeFrom(point, normal), point };
+    }
     const snap = this.findSnap();
     const face = this.pickFace();
     if (face) {
@@ -842,7 +890,87 @@ export class DrawEngine {
 
   // ---------- pointer ----------
 
-  private preventMenu = (e: Event) => e.preventDefault();
+  // SketchUp-style right-click menu: shows commands for whatever is already
+  // selected (entity pick, whole solid(s), or a group); if nothing is
+  // selected yet, does a quick pick under the cursor first, same as
+  // right-clicking an unselected item in SketchUp selects it. Only makes
+  // sense in the Select tool, mid-nothing (not while drawing/dragging).
+  private handleContextMenu = (e: PointerEvent) => {
+    e.preventDefault();
+    this.contextMenuState = null;
+    if (this.tool !== "select" || this.action) return this.emit();
+    this.track(e);
+    if (!this.selection.size && !this.entityPick) {
+      const underCursor = this.findEdge()?.solidId ?? this.pickFace()?.solid.id ?? null;
+      if (underCursor) {
+        const group = this.groupOf(underCursor);
+        if (group) this.selectGroupAt(group, false);
+        else this.selectWholeAt(false);
+      }
+    }
+    const ids = [...this.selection];
+    const fullGroup = this.groups.find((g) => g.memberIds.length === ids.length && g.memberIds.every((id) => this.selection.has(id)));
+    const target: ContextMenuState["target"] = this.entityPick ? "entity" : fullGroup ? "group" : ids.length ? "whole" : "empty";
+    this.contextMenuState = {
+      x: this.pointer.x,
+      y: this.pointer.y,
+      target,
+      groupName: fullGroup?.name ?? null,
+      hasHidden: this.solids.some((s) => s.hidden),
+    };
+    this.emit();
+  };
+
+  closeContextMenu() {
+    if (!this.contextMenuState) return;
+    this.contextMenuState = null;
+    this.emit();
+  }
+
+  // Converts the current view-only face/edge pick into a real whole-solid
+  // selection — "Chọn cả khối" in the right-click menu, a shortcut for the
+  // 3-click equivalent.
+  promoteEntityToWhole() {
+    if (!this.entityPick) return;
+    this.selection = new Set([this.entityPick.solidId]);
+    this.entityPick = null;
+    this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  // Keeps the current viewing direction and fits the camera to whatever's
+  // currently picked out — the whole selection, or just the one solid an
+  // entity pick belongs to. "Thu phóng đến vùng chọn" in the right-click menu.
+  zoomToSelection() {
+    const targets = this.entityPick ? this.solids.filter((s) => s.id === this.entityPick!.solidId) : this.chosen();
+    const box = boundsOf(targets);
+    if (!box) return;
+    const centre = vec(mul(add(box.min, box.max), 0.5));
+    const radius = Math.max(length(sub(box.max, box.min)) / 2, 150);
+    const distance = (radius / Math.sin((this.camera.fov * Math.PI) / 360)) * Math.max(1, 1 / this.camera.aspect) * 1.1;
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.controls.target.copy(centre);
+    this.camera.position.copy(centre).add(dir.multiplyScalar(distance));
+    this.controls.update();
+  }
+
+  // Hide (SketchUp's "Hide"): the selection stays in the drawing, just
+  // skipped by rendering/picking/snapping — see the `hidden` field on Solid.
+  // There's no per-solid Unhide (a hidden solid can't be clicked), only
+  // "Hiện tất cả" below.
+  hideSelected() {
+    if (!this.selection.size) return;
+    const ids = new Set(this.selection);
+    this.selection = new Set();
+    this.entityPick = null;
+    this.commit(this.solids.map((s) => (ids.has(s.id) ? { ...s, hidden: true } : s)));
+  }
+
+  unhideAll() {
+    if (!this.solids.some((s) => s.hidden)) return;
+    this.commit(this.solids.map((s) => (s.hidden ? { ...s, hidden: false } : s)));
+  }
 
   private track(e: PointerEvent) {
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -862,6 +990,7 @@ export class DrawEngine {
 
   private handleDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
+    this.contextMenuState = null;
     this.ctrlDown = e.ctrlKey || e.metaKey;
     this.track(e);
     (document.activeElement as HTMLElement | null)?.blur();
@@ -1007,7 +1136,7 @@ export class DrawEngine {
   private findEdge(): EdgeRef | null {
     const { x, y } = this.pointer;
     let best: { e: EdgeRef; d: number } | null = null;
-    for (const e of edgeRefs(this.solids)) {
+    for (const e of edgeRefs(this.solids.filter((s) => !s.hidden))) {
       const pa = this.screenOf(e.a);
       const pb = this.screenOf(e.b);
       if (pa.behind || pb.behind) continue;
@@ -1026,6 +1155,7 @@ export class DrawEngine {
     this.entityPick = null;
     if (!extend) this.selection.clear();
     for (const s of this.solids) {
+      if (s.hidden) continue;
       const inside = solidVertices(s).every((p) => {
         const q = this.screenOf(p);
         return !q.behind && q.x >= left && q.x <= right && q.y >= top && q.y <= bottom;
@@ -1474,7 +1604,8 @@ export class DrawEngine {
     this.ctrlAlone = e.key === "Control";
 
     if (e.key === "Escape") {
-      if (this.action) this.cancel();
+      if (this.contextMenuState) this.contextMenuState = null;
+      else if (this.action) this.cancel();
       else if (this.tool !== "select") this.tool = "select";
       else this.selection.clear();
       this.redoWith = null;
@@ -1505,6 +1636,22 @@ export class DrawEngine {
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
       this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
       return this.hover();
+    }
+    // Same arrow-key scheme, but before a draw tool's first click: locks the
+    // plane a new shape starts on to a fixed world axis (see
+    // lockedPlaneAxis/startPoint), so you can draw floating in space without
+    // an existing face to click on.
+    if (
+      !mod &&
+      !this.action &&
+      e.key.startsWith("Arrow") &&
+      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line")
+    ) {
+      e.preventDefault();
+      const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
+      this.lockedPlaneAxis = axis === undefined || this.lockedPlaneAxis === axis ? null : axis;
+      this.drawOverlay();
+      return this.emit();
     }
     if (!mod && e.key === "Backspace" && this.action?.kind === "line") {
       const a = this.action;
@@ -1697,7 +1844,7 @@ export class DrawEngine {
     const hidden =
       (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale" ? new Set(a.ids) : null;
     for (const s of this.solids) {
-      if (hidden?.has(s.id)) continue;
+      if (s.hidden || hidden?.has(s.id)) continue;
       this.solidLayer.add(...this.solidObjects(s, this.selection.has(s.id)));
     }
     this.solidLayer.updateMatrixWorld(true);
@@ -1708,6 +1855,50 @@ export class DrawEngine {
     const point = new THREE.Points(geometry, new THREE.PointsMaterial({ color, size: 9 * window.devicePixelRatio, sizeAttenuation: false, depthTest: false }));
     point.renderOrder = 11;
     this.overlay.add(point);
+  }
+
+  // SketchUp-style rotate "protractor": a ring in the rotation plane, coloured
+  // by axis when the plane lines up with a world axis (red/green/blue — same
+  // convention as the axis lines), plus a filled pie-slice showing the angle
+  // swept so far, so it's clear at a glance which axis a rotate is turning
+  // around (or that it's a free-angle rotate on an arbitrary face).
+  private drawProtractor(plane: Plane, centre: Vec3, angleDeg: number, chosen: Solid[]) {
+    const axisIndex = ([0, 1, 2] as const).find((i) => {
+      const d: Vec3 = [0, 0, 0];
+      d[i] = 1;
+      return Math.abs(dot(plane.n, d)) > 0.999;
+    });
+    const color = axisIndex !== undefined ? [COLORS.x, COLORS.y, COLORS.z][axisIndex] : COLORS.preview;
+    const box = boundsOf(chosen);
+    const radius = Math.max(box ? length(sub(box.max, box.min)) / 2 + 30 : 0, 80);
+    const ring = circlePoints([0, 0], radius, 72).map((p) => fromPlane(plane, p));
+    this.overlay.add(this.makeLine([...ring, ring[0]], color, true));
+    const rad = (angleDeg * Math.PI) / 180;
+    this.overlay.add(this.makeLine([centre, fromPlane(plane, [radius, 0])], color, true));
+    this.overlay.add(this.makeLine([centre, fromPlane(plane, [radius * Math.cos(rad), radius * Math.sin(rad)])], color, true));
+    const segments = Math.max(4, Math.round(Math.abs(angleDeg) / 6));
+    const positions: number[] = [];
+    for (let i = 0; i < segments; i++) {
+      const t0 = (rad * i) / segments;
+      const t1 = (rad * (i + 1)) / segments;
+      positions.push(
+        ...centre,
+        ...fromPlane(plane, [radius * Math.cos(t0), radius * Math.sin(t0)]),
+        ...fromPlane(plane, [radius * Math.cos(t1), radius * Math.sin(t1)]),
+      );
+    }
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    // depthTest: false — the wedge sits exactly on the rotation plane, often
+    // coplanar with the very face that was clicked to set it, so normal depth
+    // testing would have it lose to that face's opaque triangles.
+    const wedge = new THREE.Mesh(
+      geometry,
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false, depthTest: false }),
+    );
+    wedge.renderOrder = 9;
+    this.overlay.add(wedge);
   }
 
   private drawOverlay() {
@@ -1759,7 +1950,7 @@ export class DrawEngine {
       this.rebuild();
       const chosen = this.solids.filter((s) => a.ids.includes(s.id));
       for (const s of rotateSolidsByAngle(chosen, a.centre, a.plane.n, a.angle)) this.overlay.add(...this.solidObjects(s, true));
-      this.overlay.add(this.makeLine([a.centre, fromPlane(a.plane, [80, 0])], COLORS.preview, true));
+      this.drawProtractor(a.plane, a.centre, a.angle, chosen);
     }
     if (a?.kind === "scale") {
       this.rebuild();
@@ -1776,10 +1967,36 @@ export class DrawEngine {
       this.dotAt(a.from, COLORS.pick);
       this.dotAt(a.to, COLORS.pick);
     }
-    // Which face "Đẩy/kéo" (or a new shape) would land on.
-    if (!a && this.tool !== "select" && this.tool !== "move" && this.tool !== "rotate" && this.tool !== "scale" && this.tool !== "tape" && this.pointer.inside) {
+    // Which face "Đẩy/kéo" (or a new shape) would land on — skipped while a
+    // drawing-plane lock is active, since that deliberately ignores faces.
+    if (
+      !a &&
+      this.lockedPlaneAxis === null &&
+      this.tool !== "select" &&
+      this.tool !== "move" &&
+      this.tool !== "rotate" &&
+      this.tool !== "scale" &&
+      this.tool !== "tape" &&
+      this.pointer.inside
+    ) {
       const hit = this.pickFace();
       if (hit && canPush(hit.solid, hit.face)) this.highlight(hit.solid, hit.face);
+    }
+    // A locked drawing plane, with nothing clicked yet: shows where a new
+    // shape would start (floating in space, no face needed), coloured by axis.
+    if (
+      !a &&
+      this.lockedPlaneAxis !== null &&
+      this.pointer.inside &&
+      (this.tool === "rect" || this.tool === "circle" || this.tool === "polygon" || this.tool === "star" || this.tool === "line")
+    ) {
+      const start = this.startPoint();
+      if (start) {
+        const color = [COLORS.x, COLORS.y, COLORS.z][this.lockedPlaneAxis];
+        const half = 150;
+        loop(start.plane, [[-half, -half], [half, -half], [half, half], [-half, half]], color);
+        this.dotAt(start.point, color);
+      }
     }
     if (this.lastSnap) this.dotAt(this.lastSnap.p, this.lastSnap.label === "Trên cạnh" ? COLORS.x : COLORS.y);
     if (this.entityPick) {

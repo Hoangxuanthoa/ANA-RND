@@ -53,6 +53,11 @@ export interface Solid {
   // what actually gets rendered/selected/moved; origin/u/v/n/pts/height are
   // just unused placeholders kept so the type doesn't need a union split.
   sweepMesh?: SweepMesh;
+  // Hidden (SketchUp's "Hide"): kept in the drawing and in its group, but
+  // skipped by rendering, picking, and snapping — "Hiện tất cả" (Unhide All)
+  // is the only way back, there's no per-solid "Unhide" affordance yet since
+  // a hidden solid can't be clicked.
+  hidden?: boolean;
 }
 
 // "top"/"bottom" = the two caps; a number = the side along outline edge i.
