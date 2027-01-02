@@ -1315,9 +1315,14 @@ export class DrawEngine {
     return { plane: planeFrom(point, [0, 0, 1]), point };
   }
 
-  // The cursor inside a locked drawing plane, in plane coordinates.
-  private pointOnPlane(plane: Plane): { q: Vec2; snap: Snap | null } | null {
-    const snap = this.findSnap();
+  // The cursor inside a locked drawing plane, in plane coordinates. `skip`
+  // excludes the solid(s) being transformed from snap candidates — same as
+  // move/scale's hover already does — so aiming/rotating near the very
+  // solid being rotated (the usual case, since the centre sits on or next
+  // to it) doesn't keep snapping the cursor onto that solid's own nearby
+  // corners instead of tracking free mouse movement.
+  private pointOnPlane(plane: Plane, skip?: Set<string>): { q: Vec2; snap: Snap | null } | null {
+    const snap = this.findSnap(skip);
     if (snap) {
       const q = toPlane(plane, snap.p);
       return { q: [clean(q[0]), clean(q[1])], snap };
@@ -1780,7 +1785,8 @@ export class DrawEngine {
   private clickRotate(a: Extract<Action, { kind: "rotate" } | { kind: "meshRotate" }>) {
     this.hover();
     if (!a.armed) {
-      const found = this.pointOnPlane(a.plane);
+      const skip = new Set(a.kind === "rotate" ? a.ids : a.solidIds);
+      const found = this.pointOnPlane(a.plane, skip);
       if (!found || Math.hypot(found.q[0], found.q[1]) < 0.5) return; // too close to centre to aim a direction — ignore, stay in stage 1
       const worldPoint = fromPlane(a.plane, found.q);
       const u = unit(sub(worldPoint, a.centre));
@@ -1895,7 +1901,10 @@ export class DrawEngine {
       const under = hit?.solid.id ?? this.findEdge()?.solidId ?? null;
       if (under && !this.selection.has(under)) this.selection = new Set([under]);
       if (!this.selection.size) return;
-      const centre = snap?.p ?? hit?.point;
+      // The centre can be ANY point, not just one that lands on a face/edge
+      // of the selected solid(s) — fall back to the ground plane (same as
+      // findSnap's own ground fallback) so clicking empty space still works.
+      const centre = snap?.p ?? hit?.point ?? this.rayOnPlane([0, 0, 0], [0, 0, 1]);
       if (!centre) return;
       const axis = this.rotateAxis(hit);
       this.action = { kind: "rotate", plane: planeFrom(centre, axis), centre, angle: 0, armed: false, ids: [...this.selection] };
@@ -2093,7 +2102,7 @@ export class DrawEngine {
       }
       this.lastSnap = snap;
     } else if (a.kind === "rotate") {
-      const found = this.pointOnPlane(a.plane);
+      const found = this.pointOnPlane(a.plane, new Set(a.ids));
       if (found) a.angle = clean((Math.atan2(found.q[1], found.q[0]) * 180) / Math.PI);
       this.lastSnap = found?.snap ?? null;
     } else if (a.kind === "scale") {
@@ -2109,7 +2118,7 @@ export class DrawEngine {
       // Same plane-relative atan2 as whole-solid `rotate` above — `a.plane`'s
       // own origin is already `a.centre` (see begin()/clickRotate()), so
       // `found.q` comes back centre-relative with no extra subtraction.
-      const found = this.pointOnPlane(a.plane);
+      const found = this.pointOnPlane(a.plane, new Set(a.solidIds));
       if (found) a.angle = clean((Math.atan2(found.q[1], found.q[0]) * 180) / Math.PI);
       this.lastSnap = found?.snap ?? null;
     } else if (a.kind === "meshScale") {
@@ -2741,10 +2750,15 @@ export class DrawEngine {
     // While moving (not copying), rotating, or scaling, the originals are
     // shown by the transformed preview instead.
     const a = this.action;
+    // Rotate (whole-solid or mesh) stays visible in its original, unrotated
+    // form during stage 1 (aiming the 0° direction, before the 2nd click
+    // arms it) — nothing is actually changing yet, so hiding it would just
+    // be confusing. Only once armed does the original give way to the
+    // rotated preview, same as Move/Scale already do throughout their drag.
     const hidden =
-      (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale"
+      (a?.kind === "move" && !this.copyMode) || (a?.kind === "rotate" && a.armed) || a?.kind === "scale"
         ? new Set(a.ids)
-        : a?.kind === "meshMove" || a?.kind === "meshRotate" || a?.kind === "meshScale"
+        : a?.kind === "meshMove" || (a?.kind === "meshRotate" && a.armed) || a?.kind === "meshScale"
           ? new Set(a.solidIds)
           : null;
     for (const s of this.solids) {
