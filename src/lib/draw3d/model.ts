@@ -7,15 +7,31 @@ export type Vec3 = [number, number, number];
 
 export type SolidKind = "rect" | "circle" | "poly" | "sweep";
 
-// A Group/Component (the engine treats both the same for now — real
-// Component instancing, where editing one copy edits every instance, is a
-// separate, bigger feature): a named bundle of solid ids that always
-// selects, moves, rotates, etc. together with one click, instead of each
-// solid needing its own selection.
+// A Group or Component: a named bundle of solid ids that always selects,
+// moves, rotates, etc. together with one click, instead of each solid
+// needing its own selection. Double-clicking one opens it for editing
+// in place (see DrawEngine.activeGroup) — inside, its own members behave
+// like ordinary ungrouped solids again.
+//
+// Group vs Component, same as SketchUp: copying a Group makes an
+// independent copy (edit one, the other is untouched — already true of any
+// copy, nothing extra needed). Copying a Component makes another INSTANCE
+// of the same shared definition (`componentDefId` matches across all of
+// them) — editing one instance's shape (Push/Pull or a size change on one
+// of its member solids, while editing that instance in place) replays the
+// same change onto every sibling instance, same index, same member solid.
+// This covers the two operations that matter for "edit one, they all
+// change" without a full separate-definition data model: a push/resize is
+// already expressed in the solid's OWN local frame, so the identical call
+// applies correctly regardless of how each instance itself is placed/
+// rotated/scaled. Whole-instance moves/rotates/deletes are NOT synced
+// (exactly like SketchUp — moving one instance never moves the others).
 export interface SolidGroup {
   id: string;
   name: string;
   memberIds: string[];
+  kind: "group" | "component";
+  componentDefId?: string; // present only when kind === "component"
 }
 
 // A Follow-Me result: a PROFILE (arbitrary 2D outline) swept around a
@@ -58,6 +74,12 @@ export interface Solid {
   // is the only way back, there's no per-solid "Unhide" affordance yet since
   // a hidden solid can't be clicked.
   hidden?: boolean;
+  // Individual faces hidden (SketchUp's "Hide" applied to one face instead
+  // of the whole solid) — skipped by rendering only; the solid as a whole
+  // stays pickable/snappable normally. "Hiện tất cả" clears these too. For a
+  // circle, hiding any one numeric (side-wall) face hides the whole round
+  // wall, same convention as push/stipple already treating them as one face.
+  hiddenFaces?: FaceId[];
 }
 
 // "top"/"bottom" = the two caps; a number = the side along outline edge i.

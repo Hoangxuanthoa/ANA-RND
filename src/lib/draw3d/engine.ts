@@ -105,10 +105,14 @@ export interface EngineState {
   starPoints: number;
   circleSegments: number;
   groupName: string | null;
+  groupKind: "group" | "component" | null;
   canGroup: boolean;
   canUngroup: boolean;
+  activeGroupName: string | null;
+  activeGroupKind: "group" | "component" | null;
   hasHidden: boolean;
   contextMenu: ContextMenuState | null;
+  entityPick: EntityPick | null;
 }
 
 // What to show in the right-click menu and where — built once, when the menu
@@ -119,6 +123,7 @@ export interface ContextMenuState {
   y: number;
   target: "empty" | "entity" | "whole" | "group";
   groupName: string | null;
+  groupKind: "group" | "component" | null;
   hasHidden: boolean;
 }
 
@@ -146,7 +151,7 @@ type Action =
 // on). View-only for now — picking an entity doesn't yet let you move/edit
 // just that face/edge; it's the groundwork for later, real per-entity
 // editing.
-type EntityPick =
+export type EntityPick =
   | { kind: "face"; solidId: string; face: FaceId; withBorder: boolean }
   | { kind: "edge"; solidId: string; a: Vec3; b: Vec3; faces: FaceId[]; withFaces: boolean; curve?: Vec3[] };
 
@@ -235,6 +240,9 @@ export class DrawEngine {
   private solids: Solid[] = [];
   private groups: SolidGroup[] = [];
   private groupCounter = 1;
+  // The Group/Component currently open for editing in place (double-click,
+  // or "Sửa nhóm/component" in the right-click menu) — see enterGroup().
+  private activeGroup: SolidGroup | null = null;
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
   // A bold preview of whatever edge is under the cursor in the Select tool,
@@ -524,14 +532,13 @@ export class DrawEngine {
   // stay fixed, like SketchUp. resizeOutline already regenerates those
   // around the same local centre, so they just skip the corner re-anchor.
   setSize(id: string, width: number, depth: number, height: number) {
-    this.commit(
-      this.solids.map((s) => {
-        if (s.id !== id) return s;
-        const resized = { ...resizeOutline(s, width, depth), height: Math.max(clean(height) || 0, 0) };
-        if (s.circle || s.regular) return resized;
-        return translate(resized, sub(boundsOf([s])!.min, boundsOf([resized])!.min));
-      }),
-    );
+    const apply = (s: Solid): Solid => {
+      const resized = { ...resizeOutline(s, width, depth), height: Math.max(clean(height) || 0, 0) };
+      if (s.circle || s.regular) return resized;
+      return translate(resized, sub(boundsOf([s])!.min, boundsOf([resized])!.min));
+    };
+    const next = this.solids.map((s) => (s.id === id ? apply(s) : s));
+    this.commit(this.syncComponentEdit(id, next, apply));
   }
 
   toggleCopy() {
@@ -576,23 +583,22 @@ export class DrawEngine {
   // Regenerates an existing circle/polygon/star solid with a new segment,
   // side, or point count — keeping its centre and radius.
   setSolidSides(id: string, n: number) {
-    this.commit(
-      this.solids.map((s) => {
-        if (s.id !== id) return s;
-        if (s.circle) {
-          const segments = Math.min(Math.max(Math.round(n), 3), 128);
-          return { ...s, circle: { ...s.circle, segments }, pts: circlePoints(s.circle.c, s.circle.r, segments) };
-        }
-        if (s.regular) {
-          const sides = Math.min(Math.max(Math.round(n), 3), s.regular.star ? 24 : 48);
-          const pts = s.regular.star
-            ? starPoints(s.regular.c, s.regular.r, s.regular.r * s.regular.star.innerRatio, sides)
-            : polygonPoints(s.regular.c, s.regular.r, sides);
-          return { ...s, regular: { ...s.regular, sides }, pts };
-        }
-        return s;
-      }),
-    );
+    const apply = (s: Solid): Solid => {
+      if (s.circle) {
+        const segments = Math.min(Math.max(Math.round(n), 3), 128);
+        return { ...s, circle: { ...s.circle, segments }, pts: circlePoints(s.circle.c, s.circle.r, segments) };
+      }
+      if (s.regular) {
+        const sides = Math.min(Math.max(Math.round(n), 3), s.regular.star ? 24 : 48);
+        const pts = s.regular.star
+          ? starPoints(s.regular.c, s.regular.r, s.regular.r * s.regular.star.innerRatio, sides)
+          : polygonPoints(s.regular.c, s.regular.r, sides);
+        return { ...s, regular: { ...s.regular, sides }, pts };
+      }
+      return s;
+    };
+    const next = this.solids.map((s) => (s.id === id ? apply(s) : s));
+    this.commit(this.syncComponentEdit(id, next, apply));
   }
 
   // ---------- state ----------
@@ -619,19 +625,33 @@ export class DrawEngine {
     }
   }
 
-  // Bundles the current selection into one Group/Component — after this,
-  // clicking any member (even just once) selects every member together.
-  // Real Component instancing (one shared definition, many copies, edit one
-  // = edit all) isn't implemented — this is a plain Group either way, which
-  // covers the actual day-to-day need (select/move/rotate/delete as a unit)
-  // without the bigger shared-geometry machinery.
+  // Bundles the current selection into one Group — after this, clicking any
+  // member (even just once) selects every member together. Copying a Group
+  // makes an independent copy (see preserveGroups) — edit one, the other is
+  // untouched.
   groupSelected() {
+    this.bundleSelected("group");
+  }
+
+  // Bundles the current selection into one Component — behaves like a Group
+  // for select/move/delete, but copying one (Ctrl+copy, Mirror, Array) makes
+  // another INSTANCE of the same shared definition: editing one instance's
+  // shape while inside it (Push/Pull, or a size change) replays onto every
+  // sibling instance. See the SolidGroup comment in model.ts.
+  makeComponentSelected() {
+    this.bundleSelected("component");
+  }
+
+  private bundleSelected(kind: "group" | "component") {
     const ids = [...this.selection];
     if (!ids.length) return;
     const involved = this.groups.filter((g) => g.memberIds.some((id) => ids.includes(id)));
     const merged = new Set(ids);
     involved.forEach((g) => g.memberIds.forEach((id) => merged.add(id)));
-    const group: SolidGroup = { id: newId(), name: `Nhóm ${this.groupCounter++}`, memberIds: [...merged] };
+    // Merging into an existing Component keeps sharing its definition;
+    // otherwise a Component freshly made here gets its own new definition id.
+    const componentDefId = kind === "component" ? (involved.find((g) => g.componentDefId)?.componentDefId ?? newId()) : undefined;
+    const group: SolidGroup = { id: newId(), name: `${kind === "component" ? "Component" : "Nhóm"} ${this.groupCounter++}`, memberIds: [...merged], kind, componentDefId };
     this.groups = [...this.groups.filter((g) => !involved.includes(g)), group];
     this.saveGroups();
     this.selection = new Set(merged);
@@ -640,12 +660,46 @@ export class DrawEngine {
   }
 
   // Dissolves any group the current selection touches — the solids stay,
-  // just ungrouped (back to ordinary 1/2/3-click entity selection).
+  // just ungrouped (back to ordinary 1/2/3-click entity selection). Only
+  // dissolves the instance(s) actually selected — sibling instances of the
+  // same Component (if any) are untouched, same as SketchUp's Explode.
   ungroupSelected() {
     const ids = [...this.selection];
-    if (!this.groups.some((g) => g.memberIds.some((id) => ids.includes(id)))) return;
-    this.groups = this.groups.filter((g) => !g.memberIds.some((id) => ids.includes(id)));
+    const touched = this.groups.filter((g) => g.memberIds.some((id) => ids.includes(id)));
+    if (!touched.length) return;
+    this.groups = this.groups.filter((g) => !touched.includes(g));
+    if (this.activeGroup && touched.some((g) => g.id === this.activeGroup!.id)) this.activeGroup = null;
     this.saveGroups();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  // Opens a Group/Component for editing in place — double-click on it (or
+  // "Sửa nhóm/component" in the right-click menu), same as SketchUp. Its own
+  // members become individually selectable/editable again (normal 1/2/3-
+  // click scheme); everything else dims and can't be picked until you leave
+  // (click outside, Escape, or exitActiveGroup()).
+  private enterGroup(group: SolidGroup) {
+    this.activeGroup = group;
+    this.selection = new Set();
+    this.entityPick = null;
+    this.clickCount = 0;
+    this.rebuild();
+    this.drawOverlay();
+    this.emit();
+  }
+
+  enterActiveGroupSelected() {
+    const group = this.fullGroupSelected();
+    if (group) this.enterGroup(group);
+  }
+
+  exitActiveGroup() {
+    if (!this.activeGroup) return;
+    this.activeGroup = null;
+    this.selection = new Set();
+    this.entityPick = null;
+    this.rebuild();
     this.drawOverlay();
     this.emit();
   }
@@ -657,9 +711,11 @@ export class DrawEngine {
   }
 
   // After copying a set of solids (new ids, same order as `originals`),
-  // keeps any Group/Component they belonged to by creating a matching NEW
-  // group for the copies — without this, Ctrl+copy / Mirror / Array of a
-  // grouped selection "explodes" into loose, ungrouped solids.
+  // keeps any Group/Component they belonged to — without this, Ctrl+copy /
+  // Mirror / Array of a grouped selection "explodes" into loose, ungrouped
+  // solids. A Group copy gets its OWN independent new group (edit one,
+  // other untouched); a Component copy gets a new group too, but SHARES the
+  // original's componentDefId — a new instance of the same definition.
   private preserveGroups(originals: Solid[], copies: Solid[]) {
     const idMap = new Map(originals.map((s, i) => [s.id, copies[i]?.id]));
     const touched = new Map<string, SolidGroup>();
@@ -671,12 +727,32 @@ export class DrawEngine {
     const newGroups: SolidGroup[] = [];
     touched.forEach((g) => {
       const memberIds = g.memberIds.map((id) => idMap.get(id)).filter((id): id is string => !!id);
-      if (memberIds.length) newGroups.push({ id: newId(), name: g.name, memberIds });
+      if (memberIds.length) newGroups.push({ id: newId(), name: g.name, memberIds, kind: g.kind, componentDefId: g.componentDefId });
     });
     if (newGroups.length) {
       this.groups = [...this.groups, ...newGroups];
       this.saveGroups();
     }
+  }
+
+  // If `solidId` is a member of the active Component's edit context, applies
+  // the SAME local-frame operation to the corresponding member (same index)
+  // of every sibling instance sharing the same definition — "edit one, they
+  // all change". `solids` is the array already updated for `solidId` itself;
+  // this layers the sibling updates on top and returns the result.
+  private syncComponentEdit(solidId: string, solids: Solid[], apply: (sibling: Solid) => Solid): Solid[] {
+    const group = this.activeGroup;
+    if (!group || group.kind !== "component" || !group.componentDefId) return solids;
+    const index = group.memberIds.indexOf(solidId);
+    if (index < 0) return solids;
+    const siblingIds = new Set(
+      this.groups
+        .filter((g) => g.id !== group.id && g.componentDefId === group.componentDefId)
+        .map((g) => g.memberIds[index])
+        .filter((id): id is string => !!id),
+    );
+    if (!siblingIds.size) return solids;
+    return solids.map((s) => (siblingIds.has(s.id) ? apply(s) : s));
   }
 
   private commit(next: Solid[]) {
@@ -696,6 +772,7 @@ export class DrawEngine {
       this.groups = groups;
       this.saveGroups();
     }
+    if (this.activeGroup) this.activeGroup = this.groups.find((g) => g.id === this.activeGroup!.id) ?? null;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
@@ -731,14 +808,25 @@ export class DrawEngine {
       starPoints: this.starPointCount,
       circleSegments: this.circleSegmentCount,
       groupName: fullGroup?.name ?? null,
+      groupKind: fullGroup?.kind ?? null,
       canGroup: ids.length > 0,
       canUngroup: this.groups.some((g) => g.memberIds.some((id) => this.selection.has(id))),
-      hasHidden: this.solids.some((s) => s.hidden),
+      activeGroupName: this.activeGroup?.name ?? null,
+      activeGroupKind: this.activeGroup?.kind ?? null,
+      hasHidden: this.solids.some((s) => s.hidden || s.hiddenFaces?.length),
       contextMenu: this.contextMenuState,
+      entityPick: this.entityPick,
     });
   }
 
   private hintText(): string {
+    const base = this.hintTextBase();
+    if (!this.activeGroup) return base;
+    const label = this.activeGroup.kind === "component" ? "Component" : "Nhóm";
+    return `[Đang sửa bên trong ${label} "${this.activeGroup.name}" — bấm ra ngoài hoặc Esc để thoát] ${base}`;
+  }
+
+  private hintTextBase(): string {
     const a = this.action;
     switch (this.tool) {
       case "select":
@@ -981,11 +1069,10 @@ export class DrawEngine {
     this.track(e);
     if (!this.selection.size && !this.entityPick) {
       const underCursor = this.findEdge()?.solidId ?? this.pickFace()?.solid.id ?? null;
-      if (underCursor) {
-        const group = this.groupOf(underCursor);
-        if (group) this.selectGroupAt(group, false);
-        else this.selectWholeAt(false);
-      }
+      if (this.activeGroup && !(underCursor && this.activeGroup.memberIds.includes(underCursor))) this.activeGroup = null;
+      const group = underCursor ? this.groupOf(underCursor) : undefined;
+      if (group && group.id !== this.activeGroup?.id) this.selectGroupAt(group, false);
+      else if (underCursor) this.selectWholeAt(false);
     }
     const ids = [...this.selection];
     const fullGroup = this.fullGroupSelected();
@@ -995,7 +1082,8 @@ export class DrawEngine {
       y: this.pointer.y,
       target,
       groupName: fullGroup?.name ?? null,
-      hasHidden: this.solids.some((s) => s.hidden),
+      groupKind: fullGroup?.kind ?? null,
+      hasHidden: this.solids.some((s) => s.hidden || s.hiddenFaces?.length),
     };
     this.emit();
   };
@@ -1047,8 +1135,18 @@ export class DrawEngine {
   }
 
   unhideAll() {
-    if (!this.solids.some((s) => s.hidden)) return;
-    this.commit(this.solids.map((s) => (s.hidden ? { ...s, hidden: false } : s)));
+    if (!this.solids.some((s) => s.hidden || s.hiddenFaces?.length)) return;
+    this.commit(this.solids.map((s) => (s.hidden || s.hiddenFaces?.length ? { ...s, hidden: false, hiddenFaces: undefined } : s)));
+  }
+
+  // Hides just the picked face ("Ẩn mặt này" — the entity-pick's narrower
+  // sibling of hideSelected) — the solid itself stays, fully pickable; only
+  // that one face stops rendering. "Hiện tất cả" is the only way back.
+  hideEntityFace() {
+    if (this.entityPick?.kind !== "face") return;
+    const { solidId, face } = this.entityPick;
+    this.entityPick = null;
+    this.commit(this.solids.map((s) => (s.id === solidId ? { ...s, hiddenFaces: [...(s.hiddenFaces ?? []), face] } : s)));
   }
 
   private track(e: PointerEvent) {
@@ -1104,18 +1202,39 @@ export class DrawEngine {
         this.selectInBox(e.shiftKey);
         return;
       }
-      // A grouped/componentized solid is opaque — 1 click always selects
-      // the whole group, same as real SketchUp (no per-face/edge picking
-      // into a group's own contents without entering it, which isn't
-      // implemented). Ungrouped geometry keeps the 1/2/3-click scheme below.
       const underCursor = this.findEdge()?.solidId ?? this.pickFace()?.solid.id ?? null;
-      const group = underCursor ? this.groupOf(underCursor) : undefined;
-      if (group) {
+      // Editing a group/component in place and clicked OUTSIDE its members
+      // (empty space, a different solid, a different group entirely): leave
+      // edit mode first and stop there — SketchUp closes the group the same
+      // way; the click doesn't also select whatever's now visible outside.
+      if (this.activeGroup && !(underCursor && this.activeGroup.memberIds.includes(underCursor))) {
         this.clickCount = 0;
-        this.selectGroupAt(group, e.shiftKey);
+        this.exitActiveGroup();
         return;
       }
-      // SketchUp's own scheme for ungrouped geometry: 1 click = just the
+      const group = underCursor ? this.groupOf(underCursor) : undefined;
+      // A grouped/componentized solid, clicked from OUTSIDE it, is opaque —
+      // 1 click selects the whole group, a quick 2nd click (double-click)
+      // opens it for editing in place, same as real SketchUp. Its OWN
+      // members (group === this.activeGroup, already handled above) fall
+      // through to the normal per-entity scheme below instead, exactly like
+      // ungrouped geometry.
+      if (group && group.id !== this.activeGroup?.id) {
+        const now = performance.now();
+        const closeEnough = Math.hypot(this.pointer.x - this.lastClickPos.x, this.pointer.y - this.lastClickPos.y) < 6;
+        this.clickCount = now - this.lastClickAt < 400 && closeEnough ? this.clickCount + 1 : 1;
+        this.lastClickAt = now;
+        this.lastClickPos = { x: this.pointer.x, y: this.pointer.y };
+        if (this.clickCount >= 2) {
+          this.clickCount = 0;
+          this.enterGroup(group);
+        } else {
+          this.selectGroupAt(group, e.shiftKey);
+        }
+        return;
+      }
+      // SketchUp's own scheme for ungrouped geometry (also used for a
+      // grouped solid's OWN members while editing it in place): 1 click = just the
       // face/edge under the cursor, 2 = that plus its immediate border, 3 =
       // the whole connected solid (selectWholeAt, same as Move/Rotate/etc.
       // have always used).
@@ -1556,7 +1675,8 @@ export class DrawEngine {
           this.selection = new Set([newSolid.id]);
           this.commit([...this.solids, newSolid]);
         } else {
-          this.commit(this.solids.map((s) => (s.id === a.id ? pushFace(s, a.face, d) : s)));
+          const pushed = this.solids.map((s) => (s.id === a.id ? pushFace(s, a.face, d) : s));
+          this.commit(this.syncComponentEdit(a.id, pushed, (sib) => pushFace(sib, a.face, d)));
         }
         this.allowRetype((t) => {
           this.action = a;
@@ -1709,6 +1829,7 @@ export class DrawEngine {
     if (e.key === "Escape") {
       if (this.contextMenuState) this.contextMenuState = null;
       else if (this.action) this.cancel();
+      else if (this.activeGroup) this.activeGroup = null;
       else if (this.tool !== "select") this.tool = "select";
       else this.selection.clear();
       this.redoWith = null;
@@ -1852,12 +1973,18 @@ export class DrawEngine {
     return line;
   }
 
-  private solidObjects(s: Solid, selected: boolean): [THREE.Mesh, THREE.LineSegments] {
-    if (s.sweepMesh) return this.sweptSolidObjects(s, s.sweepMesh, selected);
+  private solidObjects(s: Solid, selected: boolean, dim = false): [THREE.Mesh, THREE.LineSegments] {
+    if (s.sweepMesh) return this.sweptSolidObjects(s, s.sweepMesh, selected, dim);
     const n = s.pts.length;
     const positions: number[] = [];
     const faces: FaceId[] = [];
+    // A circle's side is one round wall, not N facets (see edgeRefs) — so
+    // hiding ANY one of its numeric faces hides the whole wall, matching how
+    // push/stipple already treat them as interchangeable.
+    const hiddenRound = s.circle && s.hiddenFaces?.some((f) => typeof f === "number");
+    const isHiddenFace = (face: FaceId) => !!s.hiddenFaces?.includes(face) || (typeof face === "number" && !!hiddenRound);
     const tri = (face: FaceId, ...corners: Vec3[]) => {
+      if (isHiddenFace(face)) return;
       positions.push(...corners.flat());
       faces.push(face);
     };
@@ -1886,6 +2013,8 @@ export class DrawEngine {
       new THREE.MeshLambertMaterial({
         color: selected ? COLORS.selected : COLORS.face,
         side: THREE.DoubleSide,
+        transparent: dim,
+        opacity: dim ? 0.25 : 1,
         polygonOffset: true,
         polygonOffsetFactor: s.height > 0 ? 1 : -1,
         polygonOffsetUnits: s.height > 0 ? 1 : -4,
@@ -1904,7 +2033,7 @@ export class DrawEngine {
     }
     const lines = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
-      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge }),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge, transparent: dim, opacity: dim ? 0.25 : 1 }),
     );
     return [mesh, lines];
   }
@@ -1913,14 +2042,17 @@ export class DrawEngine {
   // buildSweepMesh), so this just uploads it — no outline/height math here.
   // Edge lines are just the per-path-step profile rings (not the full quad
   // grid), enough to read the tube's shape without drowning it in lines.
-  private sweptSolidObjects(s: Solid, sweep: SweepMesh, selected: boolean): [THREE.Mesh, THREE.LineSegments] {
+  private sweptSolidObjects(s: Solid, sweep: SweepMesh, selected: boolean, dim = false): [THREE.Mesh, THREE.LineSegments] {
     const positions: number[] = [];
     const faces: FaceId[] = sweep.faces.map(() => 0);
     for (const [a, b, c] of sweep.faces) positions.push(...sweep.vertices[a], ...sweep.vertices[b], ...sweep.vertices[c]);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     geometry.computeVertexNormals();
-    const mesh = new THREE.Mesh(geometry, new THREE.MeshLambertMaterial({ color: selected ? COLORS.selected : COLORS.face, side: THREE.DoubleSide }));
+    const mesh = new THREE.Mesh(
+      geometry,
+      new THREE.MeshLambertMaterial({ color: selected ? COLORS.selected : COLORS.face, side: THREE.DoubleSide, transparent: dim, opacity: dim ? 0.25 : 1 }),
+    );
     mesh.userData = { id: s.id, faces };
 
     const edges: Vec3[] = [];
@@ -1932,7 +2064,7 @@ export class DrawEngine {
     }
     const lines = new THREE.LineSegments(
       new THREE.BufferGeometry().setFromPoints(edges.map(vec)),
-      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge }),
+      new THREE.LineBasicMaterial({ color: selected ? COLORS.pick : COLORS.edge, transparent: dim, opacity: dim ? 0.25 : 1 }),
     );
     return [mesh, lines];
   }
@@ -1946,7 +2078,10 @@ export class DrawEngine {
       (a?.kind === "move" && !this.copyMode) || a?.kind === "rotate" || a?.kind === "scale" ? new Set(a.ids) : null;
     for (const s of this.solids) {
       if (s.hidden || hidden?.has(s.id)) continue;
-      this.solidLayer.add(...this.solidObjects(s, this.selection.has(s.id)));
+      // Editing a Group/Component in place: everything outside it dims, so
+      // its own members stand out as the thing you can actually work on.
+      const dim = !!this.activeGroup && !this.activeGroup.memberIds.includes(s.id);
+      this.solidLayer.add(...this.solidObjects(s, this.selection.has(s.id), dim));
     }
     this.solidLayer.updateMatrixWorld(true);
   }
@@ -2182,6 +2317,15 @@ export class DrawEngine {
     if (!a && this.fullGroupSelected()) {
       const box = boundsOf(this.chosen());
       if (box) this.drawBoundingBox(box, COLORS.entity);
+    }
+    // Editing a Group/Component in place: a standing boundary around its
+    // members (distinct from the selection box above — this one stays up
+    // regardless of what's selected INSIDE, as long as the edit context is
+    // open), so it's clear what you can still reach before clicking out.
+    if (this.activeGroup) {
+      const members = this.solids.filter((s) => this.activeGroup!.memberIds.includes(s.id));
+      const box = boundsOf(members);
+      if (box) this.drawBoundingBox(box, COLORS.preview);
     }
     // A statically-selected whole solid/group (3-click, or a group select) —
     // not the narrower 1/2-click face/edge pick, and not a live drag preview

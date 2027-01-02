@@ -167,6 +167,28 @@ function ArraySection({ engine }: { engine: DrawEngine }) {
   );
 }
 
+// Shown whenever a Group/Component is open for editing in place (double-
+// click on it, or "Sửa nhóm/Component" in the right-click menu) — persists
+// across the panel's other sections/state, since it's independent of
+// whatever is selected INSIDE the group right now.
+function ActiveGroupBanner({ state, engine }: { state: EngineState; engine: DrawEngine }) {
+  if (!state.activeGroupName) return null;
+  return (
+    <div className="flex items-center justify-between gap-2 border-b border-line bg-accent-soft px-3.5 py-2">
+      <span className="text-[12.5px] font-semibold text-accent-soft-text">
+        Đang sửa: {state.activeGroupKind === "component" ? "Component" : "Nhóm"} “{state.activeGroupName}”
+      </span>
+      <button
+        type="button"
+        onClick={() => engine.exitActiveGroup()}
+        className="h-7 flex-shrink-0 rounded-md border border-line bg-surface px-2.5 text-[12px] font-semibold text-text hover:bg-bg"
+      >
+        Thoát
+      </button>
+    </div>
+  );
+}
+
 function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }) {
   const chosen = state.solids.filter((s) => state.selection.includes(s.id));
   const box = boundsOf(chosen);
@@ -175,6 +197,7 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
   if (!box) {
     return (
       <>
+        <ActiveGroupBanner state={state} engine={engine} />
         <Section title="Bản vẽ">
           <p className="text-[12.5px] text-text-muted">{state.solids.length} khối. Bấm vào một khối để xem và sửa kích thước.</p>
         </Section>
@@ -200,9 +223,11 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
   }
 
   const [x, y, z] = box.min;
+  const groupLabel = state.groupName ? `${state.groupKind === "component" ? "Component" : "Nhóm"}: ${state.groupName}` : null;
   return (
     <>
-      <Section title={state.groupName ? `Nhóm: ${state.groupName}` : single ? "Đang chọn" : `Đang chọn ${chosen.length} khối`}>
+      <ActiveGroupBanner state={state} engine={engine} />
+      <Section title={groupLabel ?? (single ? "Đang chọn" : `Đang chọn ${chosen.length} khối`)}>
         {single && (
           <>
             <input
@@ -238,8 +263,20 @@ function SidePanel({ state, engine }: { state: EngineState; engine: DrawEngine }
           <ToolButton onClick={() => engine.removeSelected()}>Xoá</ToolButton>
         </div>
         <div className="grid grid-cols-2 gap-1.5">
-          <ToolButton title="Gộp phần đang chọn thành 1 nhóm — bấm 1 lần vào bất kỳ phần nào sẽ chọn cả nhóm" disabled={!state.canGroup} onClick={() => engine.groupSelected()}>
+          <ToolButton title="Gộp phần đang chọn thành 1 Nhóm — sao chép thì bản sao độc lập, sửa bản này không ảnh hưởng bản kia" disabled={!state.canGroup} onClick={() => engine.groupSelected()}>
             Tạo nhóm
+          </ToolButton>
+          <ToolButton
+            title="Gộp phần đang chọn thành 1 Component — sao chép thì các bản vẫn dùng chung hình dạng, sửa bên trong 1 bản thì mọi bản cùng đổi theo"
+            disabled={!state.canGroup}
+            onClick={() => engine.makeComponentSelected()}
+          >
+            Tạo Component
+          </ToolButton>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <ToolButton title="Vào bên trong để sửa từng mặt/khối — bấm ra ngoài hoặc Esc để thoát" disabled={!state.groupName} onClick={() => engine.enterActiveGroupSelected()}>
+            Sửa bên trong
           </ToolButton>
           <ToolButton title="Tách nhóm — các khối trở lại chọn theo mặt/cạnh như trước" disabled={!state.canUngroup} onClick={() => engine.ungroupSelected()}>
             Tách nhóm
@@ -411,6 +448,7 @@ function ContextMenu({ state, engine }: { state: EngineState; engine: DrawEngine
       {menu.target === "entity" && (
         <>
           <MenuItem onClick={() => run(() => engine.promoteEntityToWhole())}>Chọn cả khối</MenuItem>
+          {state.entityPick?.kind === "face" && <MenuItem onClick={() => run(() => engine.hideEntityFace())}>Ẩn mặt này</MenuItem>}
           <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
         </>
       )}
@@ -419,7 +457,13 @@ function ContextMenu({ state, engine }: { state: EngineState; engine: DrawEngine
           <MenuItem onClick={() => run(() => engine.removeSelected())}>Xoá</MenuItem>
           <MenuItem onClick={() => run(() => engine.hideSelected())}>Ẩn</MenuItem>
           {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.duplicateSelected())}>Nhân bản</MenuItem>}
-          {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.groupSelected())}>Tạo nhóm / Component</MenuItem>}
+          {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.groupSelected())}>Tạo nhóm</MenuItem>}
+          {menu.target === "whole" && <MenuItem onClick={() => run(() => engine.makeComponentSelected())}>Tạo Component</MenuItem>}
+          {menu.target === "group" && (
+            <MenuItem onClick={() => run(() => engine.enterActiveGroupSelected())}>
+              Sửa {menu.groupKind === "component" ? "Component" : "nhóm"}
+            </MenuItem>
+          )}
           {menu.target === "group" && <MenuItem onClick={() => run(() => engine.ungroupSelected())}>Tách nhóm (Explode)</MenuItem>}
           <MenuItem onClick={() => run(() => engine.zoomToSelection())}>Thu phóng đến vùng chọn</MenuItem>
         </>
