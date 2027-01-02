@@ -153,7 +153,7 @@ type Action =
   // what that can and can't represent. `plane` is the solid's own (u,v,n)
   // frame, reused so cursor movement projects into the same local 2D space
   // `indices` live in.
-  | { kind: "moveEntity"; solidId: string; indices: number[]; plane: Plane; base: Vec2; to: Vec2 }
+  | { kind: "moveEntity"; solidId: string; indices: number[]; plane: Plane; base: Vec2; to: Vec2; axis: 0 | 1 | null }
   | { kind: "rotateEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; angle: number }
   | { kind: "scaleEntity"; solidId: string; indices: number[]; plane: Plane; centre: Vec2; d0: number; factor: number };
 
@@ -946,7 +946,8 @@ export class DrawEngine {
           ? `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`
           : "Bấm vào một mặt để kéo dày / đẩy vào.";
       case "move":
-        if (a?.kind === "moveEntity") return "Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên.";
+        if (a?.kind === "moveEntity")
+          return `Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên. Mũi tên → ↑ khoá theo trục 1 (đỏ) / trục 2 (xanh lá) của mặt phẳng đáy.`;
         if (a?.kind === "push" && this.entityPick)
           return `Kéo theo phương đứng rồi bấm để chốt, hoặc gõ số mm rồi Enter — mặt đối diện đứng yên. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới" : "tách riêng phần mới"}.`;
         if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom"))
@@ -1564,7 +1565,7 @@ export class DrawEngine {
       if (picked) {
         const plane: Plane = { origin: picked.solid.origin, u: picked.solid.u, v: picked.solid.v, n: picked.solid.n };
         const found = this.pointOnPlane(plane);
-        if (found) this.action = { kind: "moveEntity", solidId: picked.solid.id, indices: picked.indices, plane, base: found.q, to: found.q };
+        if (found) this.action = { kind: "moveEntity", solidId: picked.solid.id, indices: picked.indices, plane, base: found.q, to: found.q, axis: null };
         this.rebuild();
         this.hover();
         this.emit();
@@ -1804,7 +1805,7 @@ export class DrawEngine {
       a.distance = Math.round((a.downY - this.pointer.y) * perPixel);
     } else if (a.kind === "moveEntity") {
       const found = this.pointOnPlane(a.plane);
-      if (found) a.to = found.q;
+      if (found) a.to = a.axis === null ? found.q : a.axis === 0 ? [found.q[0], a.base[1]] : [a.base[0], found.q[1]];
       this.lastSnap = found?.snap ?? null;
     } else if (a.kind === "rotateEntity") {
       const found = this.pointOnPlane(a.plane);
@@ -1952,8 +1953,12 @@ export class DrawEngine {
       } else this.rebuild();
     } else if (a.kind === "moveEntity") {
       const [dx, dy] = [a.to[0] - a.base[0], a.to[1] - a.base[1]];
-      const dist = Math.hypot(dx, dy) || 1;
-      const delta: Vec2 = numbers.length ? [(dx / dist) * numbers[0], (dy / dist) * numbers[0]] : [dx, dy];
+      const dist = Math.hypot(dx, dy);
+      // A typed number right after picking (before moving the mouse) has no
+      // direction of its own yet — fall back to the locked axis, same as
+      // whole-solid Move does.
+      const dir: Vec2 = dist > 0.5 ? [dx / dist, dy / dist] : a.axis === 0 ? [1, 0] : a.axis === 1 ? [0, 1] : [0, 0];
+      const delta: Vec2 = numbers.length ? [dir[0] * numbers[0], dir[1] * numbers[0]] : [dx, dy];
       if (Math.hypot(delta[0], delta[1]) > 0.05) {
         const moved = this.solids.map((s) => (s.id === a.solidId ? moveEntityPoints(s, a.indices, delta) : s));
         this.commit(this.syncComponentEdit(a.solidId, moved, (sib) => moveEntityPoints(sib, a.indices, delta)));
@@ -2118,6 +2123,16 @@ export class DrawEngine {
     if (!mod && this.action?.kind === "move" && e.key.startsWith("Arrow")) {
       e.preventDefault();
       const axis = ({ ArrowRight: 0, ArrowLeft: 1, ArrowUp: 2 } as const)[e.key as "ArrowRight"];
+      this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
+      return this.hover();
+    }
+    // Same idea for an entity move (one picked face/edge), but there are only
+    // 2 local axes to lock to (the solid's own plane has no 3rd, since this
+    // kind of edit never leaves that plane) — reusing the Line tool's
+    // red/green convention for a plane's 1st/2nd axis (see cursorOnLine).
+    if (!mod && this.action?.kind === "moveEntity" && e.key.startsWith("Arrow")) {
+      e.preventDefault();
+      const axis = ({ ArrowRight: 0, ArrowUp: 1 } as const)[e.key as "ArrowRight"];
       this.action.axis = axis === undefined || this.action.axis === axis ? null : axis;
       return this.hover();
     }
@@ -2578,6 +2593,10 @@ export class DrawEngine {
       this.rebuild();
       const solid = this.solids.find((s) => s.id === a.solidId);
       if (solid) this.overlay.add(...this.solidObjects(moveEntityPoints(solid, a.indices, [a.to[0] - a.base[0], a.to[1] - a.base[1]]), true));
+      // Red / green = locked to the plane's 1st / 2nd axis, same convention
+      // as the Line tool (cursorOnLine) and whole-solid Move.
+      const color = a.axis === null ? COLORS.preview : [COLORS.x, COLORS.y][a.axis];
+      this.overlay.add(this.makeLine([fromPlane(a.plane, a.base), fromPlane(a.plane, a.to)], color, true));
     }
     if (a?.kind === "rotateEntity") {
       this.rebuild();
