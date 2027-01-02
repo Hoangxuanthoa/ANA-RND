@@ -54,6 +54,7 @@ import {
   type Vec2,
   type Vec3,
 } from "./model";
+import { loadLang, saveLang, type Lang } from "./i18n";
 import { buildMeshDoc, type MeshDoc } from "./mesh";
 import { findAction, loadShortcuts, saveShortcuts, type ActionId, type ShortcutMap } from "./shortcuts";
 
@@ -119,6 +120,7 @@ export interface EngineState {
   hasHidden: boolean;
   showHiddenGeometry: boolean;
   showMeshPreview: boolean;
+  lang: Lang;
   contextMenu: ContextMenuState | null;
   entityPick: EntityPick | null;
 }
@@ -187,7 +189,8 @@ const COLORS = {
   stipple: 0x000000, // selected-face dot grid — black, matches SketchUp (not blue)
   ghost: 0x999999, // hidden object/geometry, shown as small dashes when "Hình học đã ẩn" is on
 };
-const AXIS_NAMES = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
+const AXIS_NAMES_VI = ["X (đỏ)", "Y (xanh lá)", "Z (xanh dương)"];
+const AXIS_NAMES_EN = ["X (red)", "Y (green)", "Z (blue)"];
 
 // SketchUp-style per-tool cursor: a small crosshair (the actual click point,
 // at the image's top-left, where the cursor "hotspot" sits) plus a simple
@@ -280,6 +283,12 @@ export class DrawEngine {
   private showMeshPreview = false;
   private meshDocCache: { solids: Solid[]; doc: MeshDoc } | null = null;
   private meshPick: { kind: "vertex" | "edge" | "face"; index: number } | null = null;
+  // Tiếng Việt / English — see i18n.ts. `tr()` below is the only place that
+  // reads this; every hint/label string in this file stays written inline
+  // as a vi/en pair at its own call site instead of keyed dictionary
+  // lookups, so the Vietnamese (the original, still the source of truth)
+  // and its translation sit right next to each other.
+  private lang: Lang = loadLang();
   private selection = new Set<string>();
   private entityPick: EntityPick | null = null;
   // A bold preview of whatever edge is under the cursor in the Select tool,
@@ -895,6 +904,7 @@ export class DrawEngine {
       hasHidden: this.solids.some((s) => this.isHidden(s)),
       showHiddenGeometry: this.showHiddenGeometry,
       showMeshPreview: this.showMeshPreview,
+      lang: this.lang,
       contextMenu: this.contextMenuState,
       entityPick: this.entityPick,
     });
@@ -916,74 +926,179 @@ export class DrawEngine {
           const solid = this.solids.find((s) => s.id === this.entityPick!.solidId);
           const what =
             this.entityPick.kind === "edge"
-              ? (this.entityPick.curve ? "cả đường tròn" : "1 cạnh") + (this.entityPick.withFaces ? " + mặt liền kề" : "")
-              : (this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`) +
-                (this.entityPick.withBorder ? " + viền ngoài" : "");
+              ? this.tr(this.entityPick.curve ? "cả đường tròn" : "1 cạnh", this.entityPick.curve ? "the whole circle" : "1 edge") +
+                (this.entityPick.withFaces ? this.tr(" + mặt liền kề", " + adjacent face") : "")
+              : this.tr(
+                  this.entityPick.face === "top" ? "mặt trên" : this.entityPick.face === "bottom" ? "mặt đáy" : `mặt bên #${(this.entityPick.face as number) + 1}`,
+                  this.entityPick.face === "top" ? "the top face" : this.entityPick.face === "bottom" ? "the bottom face" : `side face #${(this.entityPick.face as number) + 1}`,
+                ) + (this.entityPick.withBorder ? this.tr(" + viền ngoài", " + outer border") : "");
           const pick = this.entityPick;
           const limit =
             pick.kind === "face" && (pick.face === "top" || pick.face === "bottom")
-              ? "Di chuyển sẽ đẩy riêng mặt này theo phương đứng, như Đẩy/kéo; Xoay/Phóng to vẫn áp dụng cho cả khối"
+              ? this.tr(
+                  "Di chuyển sẽ đẩy riêng mặt này theo phương đứng, như Đẩy/kéo; Xoay/Phóng to vẫn áp dụng cho cả khối",
+                  "Move will push just this face vertically, like Push/Pull; Rotate/Scale still act on the whole block",
+                )
               : pick.kind === "edge" && pick.curve
-                ? "không áp dụng cho đường tròn"
-                : "Di chuyển/Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối (không kéo theo chiều cao được)";
-          return `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to (${limit}). Bấm 3 lần liên tiếp để chọn cả khối.`;
+                ? this.tr("không áp dụng cho đường tròn", "doesn't apply to a circle")
+                : this.tr(
+                    "Di chuyển/Xoay/Phóng to sẽ sửa riêng nó, chỉ trong mặt phẳng đáy của khối (không kéo theo chiều cao được)",
+                    "Move/Rotate/Scale will edit just it, only within the block's own base plane (can't drag along the height)",
+                  );
+          return this.tr(
+            `Đã chọn riêng ${what} của “${solid?.name ?? "?"}”. Chuyển sang Di chuyển/Xoay/Phóng to (${limit}). Bấm 3 lần liên tiếp để chọn cả khối.`,
+            `Picked ${what} of “${solid?.name ?? "?"}” on its own. Switch to Move/Rotate/Scale (${limit}). Click 3 times in a row to select the whole block.`,
+          );
         }
-        return "1 lần bấm = chọn riêng 1 mặt/cạnh, 2 lần = +viền/mặt liền kề, 3 lần = chọn cả khối (giống SketchUp). Shift = chọn thêm khi bấm 3 lần. Xoay hình: giữ chuột phải.";
+        return this.tr(
+          "1 lần bấm = chọn riêng 1 mặt/cạnh, 2 lần = +viền/mặt liền kề, 3 lần = chọn cả khối (giống SketchUp). Shift = chọn thêm khi bấm 3 lần. Xoay hình: giữ chuột phải.",
+          "1 click = pick just 1 face/edge, 2 clicks = +border/adjacent face, 3 clicks = select the whole block (like SketchUp). Shift = add to selection on the 3rd click. Orbit: hold right mouse button.",
+        );
       case "eraser":
-        return "Bấm vào một khối để xoá ngay (không cần chọn trước).";
+        return this.tr("Bấm vào một khối để xoá ngay (không cần chọn trước).", "Click a block to erase it right away (no need to select first).");
       case "rect":
         return a
-          ? "Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter."
-          : `Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+          ? this.tr("Bấm góc đối diện, hoặc gõ “dài,rộng” rồi Enter.", "Click the opposite corner, or type “length,width” then Enter.")
+          : this.tr(
+              `Bấm góc thứ nhất (trên mặt sàn hoặc trên một mặt của khối). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+              `Click the first corner (on the ground or a block's face). Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+            );
       case "circle":
-        return a ? "Bấm để chốt, hoặc gõ bán kính rồi Enter." : `Bấm tâm hình tròn. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+        return a
+          ? this.tr("Bấm để chốt, hoặc gõ bán kính rồi Enter.", "Click to confirm, or type the radius then Enter.")
+          : this.tr(
+              `Bấm tâm hình tròn. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+              `Click the circle's centre. Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+            );
       case "polygon":
         return a
-          ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cạnh,bán kính”, vd 8,150).`
-          : `Bấm tâm đa giác ${this.polygonSideCount} cạnh (gõ “số cạnh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+          ? this.tr(
+              `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cạnh,bán kính”, vd 8,150).`,
+              `Click to confirm, or type the radius then Enter (or “sides,radius”, e.g. 8,150).`,
+            )
+          : this.tr(
+              `Bấm tâm đa giác ${this.polygonSideCount} cạnh (gõ “số cạnh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+              `Click the centre of a ${this.polygonSideCount}-sided polygon (type “sides,radius” before confirming to change it, e.g. 8,150). Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+            );
       case "star":
         return a
-          ? `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cánh,bán kính”, vd 8,150).`
-          : `Bấm tâm ngôi sao ${this.starPointCount} cánh (gõ “số cánh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
+          ? this.tr(
+              `Bấm để chốt, hoặc gõ bán kính rồi Enter (hoặc “số cánh,bán kính”, vd 8,150).`,
+              `Click to confirm, or type the radius then Enter (or “points,radius”, e.g. 8,150).`,
+            )
+          : this.tr(
+              `Bấm tâm ngôi sao ${this.starPointCount} cánh (gõ “số cánh,bán kính” trước khi chốt để đổi, vd 8,150). Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+              `Click the centre of a ${this.starPointCount}-point star (type “points,radius” before confirming to change it, e.g. 8,150). Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+            );
       case "line":
-        if (!a) return `Bấm điểm đầu của đường viền. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
-        return "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.";
+        if (!a)
+          return this.tr(
+            `Bấm điểm đầu của đường viền. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+            `Click the outline's starting point. Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+          );
+        return this.tr(
+          "Bấm điểm tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.",
+          "Click the next point, or type the length + Enter. Click the start point again (or Enter) to close the shape.",
+        );
       case "arc":
-        if (!a) return `Bấm điểm đầu của đường cung. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`;
-        if (a.kind === "line" && a.arcEnd) return "Kéo để chỉnh độ cong rồi bấm.";
-        return "Bấm điểm cuối của cung tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.";
+        if (!a)
+          return this.tr(
+            `Bấm điểm đầu của đường cung. Mũi tên ←/→/↑ khoá mặt phẳng vẽ tự do (đang: ${this.planeLockLabel()}).`,
+            `Click the arc's starting point. Arrow keys ←/→/↑ lock the free drawing plane (now: ${this.planeLockLabel()}).`,
+          );
+        if (a.kind === "line" && a.arcEnd) return this.tr("Kéo để chỉnh độ cong rồi bấm.", "Drag to adjust the curve, then click.");
+        return this.tr(
+          "Bấm điểm cuối của cung tiếp theo, hoặc gõ chiều dài + Enter. Bấm lại điểm đầu (hoặc Enter) để khép hình.",
+          "Click the next arc's end point, or type the length + Enter. Click the start point again (or Enter) to close the shape.",
+        );
       case "push":
         return a
-          ? `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`
-          : "Bấm vào một mặt để kéo dày / đẩy vào.";
+          ? this.tr(
+              `Kéo rồi bấm để chốt, hoặc gõ số mm rồi Enter. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới (mặt trên/đáy)" : "tách riêng phần mới (mặt trên/đáy)"}.`,
+              `Drag then click to confirm, or type a number in mm then Enter. Ctrl = ${this.ctrlDown ? "SPLITTING OFF a new piece (top/bottom face)" : "split off a new piece (top/bottom face)"}.`,
+            )
+          : this.tr("Bấm vào một mặt để kéo dày / đẩy vào.", "Click a face to pull it out / push it in.");
       case "move":
         if (a?.kind === "moveEntity")
-          return `Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên. Mũi tên → ↑ khoá theo trục 1 (đỏ) / trục 2 (xanh lá) của mặt phẳng đáy.`;
+          return this.tr(
+            `Bấm chỗ đến, hoặc gõ khoảng cách + Enter — chỉ mặt/cạnh đã chọn riêng di chuyển, phần còn lại của khối đứng yên. Mũi tên → ↑ khoá theo trục 1 (đỏ) / trục 2 (xanh lá) của mặt phẳng đáy.`,
+            `Click the destination, or type the distance + Enter — only the picked face/edge moves, the rest of the block stays put. Arrow keys → ↑ lock to axis 1 (red) / axis 2 (green) of the base plane.`,
+          );
         if (a?.kind === "push" && this.entityPick)
-          return `Kéo theo phương đứng rồi bấm để chốt, hoặc gõ số mm rồi Enter — mặt đối diện đứng yên. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới" : "tách riêng phần mới"}.`;
+          return this.tr(
+            `Kéo theo phương đứng rồi bấm để chốt, hoặc gõ số mm rồi Enter — mặt đối diện đứng yên. Ctrl = ${this.ctrlDown ? "đang TÁCH RIÊNG phần mới" : "tách riêng phần mới"}.`,
+            `Drag vertically then click to confirm, or type a number in mm then Enter — the opposite face stays put. Ctrl = ${this.ctrlDown ? "SPLITTING OFF a new piece" : "split off a new piece"}.`,
+          );
         if (this.entityPick?.kind === "face" && (this.entityPick.face === "top" || this.entityPick.face === "bottom"))
-          return "Bấm rồi kéo theo phương đứng để đẩy riêng mặt này (như Đẩy/kéo, mặt đối diện đứng yên).";
-        if (this.entityPick) return "Bấm để di chuyển riêng mặt/cạnh đã chọn trong mặt phẳng đáy của khối (không kéo theo chiều cao được, không áp dụng cho đường tròn).";
+          return this.tr(
+            "Bấm rồi kéo theo phương đứng để đẩy riêng mặt này (như Đẩy/kéo, mặt đối diện đứng yên).",
+            "Click then drag vertically to push just this face (like Push/Pull, the opposite face stays put).",
+          );
+        if (this.entityPick)
+          return this.tr(
+            "Bấm để di chuyển riêng mặt/cạnh đã chọn trong mặt phẳng đáy của khối (không kéo theo chiều cao được, không áp dụng cho đường tròn).",
+            "Click to move just the picked face/edge within the block's own base plane (can't drag along the height, doesn't apply to a circle).",
+          );
         return a
-          ? `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`
-          : `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`;
+          ? this.tr(
+              `Bấm chỗ đến, hoặc gõ khoảng cách + Enter. Mũi tên → ← ↑ khoá trục. Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}.`,
+              `Click the destination, or type the distance + Enter. Arrow keys → ← ↑ lock an axis. Ctrl = ${this.copyMode ? "COPYING" : "copy"}.`,
+            )
+          : this.tr(
+              `Bấm điểm cầm (đỉnh, trung điểm…). Ctrl = ${this.copyMode ? "đang SAO CHÉP" : "sao chép"}. Sau khi chép, gõ x3 + Enter để nhân 3 bản.`,
+              `Click a grab point (vertex, midpoint…). Ctrl = ${this.copyMode ? "COPYING" : "copy"}. After copying, type x3 + Enter to make 3 copies.`,
+            );
       case "rotate":
-        if (a?.kind === "rotateEntity") return "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter — chỉ mặt/cạnh đã chọn riêng xoay quanh tâm của nó.";
-        if (this.entityPick) return "Bấm để xoay riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).";
-        if (!a) return "Bấm tâm xoay (trên sàn hoặc trên một mặt).";
-        return `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`;
+        if (a?.kind === "rotateEntity")
+          return this.tr(
+            "Kéo để chỉnh góc, bấm để chốt, hoặc gõ số độ rồi Enter — chỉ mặt/cạnh đã chọn riêng xoay quanh tâm của nó.",
+            "Drag to adjust the angle, click to confirm, or type the degrees then Enter — only the picked face/edge rotates, around its own centre.",
+          );
+        if (this.entityPick)
+          return this.tr(
+            "Bấm để xoay riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).",
+            "Click to rotate just the picked face/edge around its own centre (only applies to a side face or edge).",
+          );
+        if (!a) return this.tr("Bấm tâm xoay (trên sàn hoặc trên một mặt).", "Click the rotation centre (on the ground or a face).");
+        return this.tr(
+          `Kéo để chỉnh góc (thước đo hiện màu theo trục xoay), bấm để chốt, hoặc gõ số độ rồi Enter.`,
+          `Drag to adjust the angle (the protractor is tinted by the rotation axis), click to confirm, or type the degrees then Enter.`,
+        );
       case "scale":
-        if (a?.kind === "scaleEntity") return "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter — chỉ mặt/cạnh đã chọn riêng đổi cỡ quanh tâm của nó.";
-        if (this.entityPick) return "Bấm để phóng to/thu nhỏ riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).";
-        return a ? "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter." : "Bấm vào một khối để bắt đầu phóng to/thu nhỏ quanh tâm của nó.";
+        if (a?.kind === "scaleEntity")
+          return this.tr(
+            "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter — chỉ mặt/cạnh đã chọn riêng đổi cỡ quanh tâm của nó.",
+            "Drag out/in to change the scale, click to confirm, or type a factor (e.g. 1.5) then Enter — only the picked face/edge resizes, around its own centre.",
+          );
+        if (this.entityPick)
+          return this.tr(
+            "Bấm để phóng to/thu nhỏ riêng mặt/cạnh đã chọn quanh tâm của nó (chỉ áp dụng cho mặt bên hoặc cạnh).",
+            "Click to scale just the picked face/edge around its own centre (only applies to a side face or edge).",
+          );
+        return a
+          ? this.tr(
+              "Kéo ra/vào để đổi tỉ lệ, bấm để chốt, hoặc gõ hệ số (vd 1.5) rồi Enter.",
+              "Drag out/in to change the scale, click to confirm, or type a factor (e.g. 1.5) then Enter.",
+            )
+          : this.tr("Bấm vào một khối để bắt đầu phóng to/thu nhỏ quanh tâm của nó.", "Click a block to start scaling it around its own centre.");
       case "offset":
-        return a ? "Kéo ra/vào rồi bấm để chốt, hoặc gõ số mm rồi Enter." : "Bấm vào một khối để tạo biên cách đều (âm = thu vào trong).";
+        return a
+          ? this.tr("Kéo ra/vào rồi bấm để chốt, hoặc gõ số mm rồi Enter.", "Drag out/in then click to confirm, or type a number in mm then Enter.")
+          : this.tr("Bấm vào một khối để tạo biên cách đều (âm = thu vào trong).", "Click a block to create an offset border (negative = shrink inward).");
       case "followme":
         return this.selection.size === 1
-          ? "Đã chọn đường dẫn. Bấm vào biên dạng (mặt phẳng khác) để quét dọc theo đường dẫn."
-          : "Trước tiên: dùng công cụ Chọn để chọn đường dẫn (1 hình phẳng khép kín), rồi quay lại đây.";
+          ? this.tr(
+              "Đã chọn đường dẫn. Bấm vào biên dạng (mặt phẳng khác) để quét dọc theo đường dẫn.",
+              "Path selected. Click a profile (another flat shape) to sweep it along the path.",
+            )
+          : this.tr(
+              "Trước tiên: dùng công cụ Chọn để chọn đường dẫn (1 hình phẳng khép kín), rồi quay lại đây.",
+              "First: use the Select tool to pick a path (1 closed flat shape), then come back here.",
+            );
       default:
-        return a ? "Bấm điểm thứ hai để xem khoảng cách." : "Bấm điểm thứ nhất.";
+        return a
+          ? this.tr("Bấm điểm thứ hai để xem khoảng cách.", "Click the second point to see the distance.")
+          : this.tr("Bấm điểm thứ nhất.", "Click the first point.");
     }
   }
 
@@ -991,38 +1106,51 @@ export class DrawEngine {
   // found, instead of the normal per-tool hint (this mode doesn't draw or
   // edit anything, just confirms the mesh is built/picked correctly).
   private meshPreviewHint(): string {
-    if (!this.meshPick) return "Xem lưới (thử nghiệm): đưa chuột qua mô hình để xem đỉnh/cạnh/mặt được nhận diện từ lưới dùng chung (đỉnh ưu tiên hơn cạnh, cạnh ưu tiên hơn mặt). Chỉ xem, chưa sửa được.";
+    if (!this.meshPick)
+      return this.tr(
+        "Xem lưới (thử nghiệm): đưa chuột qua mô hình để xem đỉnh/cạnh/mặt được nhận diện từ lưới dùng chung (đỉnh ưu tiên hơn cạnh, cạnh ưu tiên hơn mặt). Chỉ xem, chưa sửa được.",
+        "Mesh preview (experimental): move the mouse over the model to see the vertex/edge/face recognised from the shared mesh (vertex beats edge, edge beats face). View-only, can't edit yet.",
+      );
     const doc = this.meshDoc();
     const fmtP = (p: Vec3) => `(${Math.round(p[0])}, ${Math.round(p[1])}, ${Math.round(p[2])})`;
     if (this.meshPick.kind === "vertex") {
-      return `ĐỈNH #${this.meshPick.index} — toạ độ ${fmtP(doc.vertices[this.meshPick.index])} mm.`;
+      return this.tr(`ĐỈNH #${this.meshPick.index} — toạ độ ${fmtP(doc.vertices[this.meshPick.index])} mm.`, `VERTEX #${this.meshPick.index} — at ${fmtP(doc.vertices[this.meshPick.index])} mm.`);
     }
     if (this.meshPick.kind === "edge") {
       const [ia, ib] = doc.edges[this.meshPick.index];
-      return `CẠNH #${this.meshPick.index} — giữa đỉnh #${ia} ${fmtP(doc.vertices[ia])} và #${ib} ${fmtP(doc.vertices[ib])}.`;
+      return this.tr(
+        `CẠNH #${this.meshPick.index} — giữa đỉnh #${ia} ${fmtP(doc.vertices[ia])} và #${ib} ${fmtP(doc.vertices[ib])}.`,
+        `EDGE #${this.meshPick.index} — between vertex #${ia} ${fmtP(doc.vertices[ia])} and #${ib} ${fmtP(doc.vertices[ib])}.`,
+      );
     }
     const face = doc.faces[this.meshPick.index];
     const solid = this.solids.find((s) => s.id === face.solidId);
-    const faceLabel = face.face === "top" ? "mặt trên" : face.face === "bottom" ? "mặt đáy" : `mặt bên #${(face.face as number) + 1}`;
-    return `MẶT #${this.meshPick.index} — ${face.verts.length} đỉnh, ${faceLabel} của “${solid?.name ?? "?"}”.`;
+    const faceLabel = this.tr(
+      face.face === "top" ? "mặt trên" : face.face === "bottom" ? "mặt đáy" : `mặt bên #${(face.face as number) + 1}`,
+      face.face === "top" ? "the top face" : face.face === "bottom" ? "the bottom face" : `side face #${(face.face as number) + 1}`,
+    );
+    return this.tr(
+      `MẶT #${this.meshPick.index} — ${face.verts.length} đỉnh, ${faceLabel} của “${solid?.name ?? "?"}”.`,
+      `FACE #${this.meshPick.index} — ${face.verts.length} vertices, ${faceLabel} of “${solid?.name ?? "?"}”.`,
+    );
   }
 
   private measureText(): [string, string] {
     const a = this.action;
-    if (!a) return ["Số đo", ""];
-    if (a.kind === "rect") return ["Dài × rộng (mm)", `${fmt(Math.abs(a.end[0]))} × ${fmt(Math.abs(a.end[1]))}`];
-    if (a.kind === "circle") return ["Bán kính (mm)", fmt(a.r)];
-    if (a.kind === "push") return ["Khoảng kéo (mm)", fmt(a.d)];
-    if (a.kind === "move") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.base)))];
-    if (a.kind === "rotate") return ["Góc xoay (độ)", fmt(a.angle)];
-    if (a.kind === "scale") return ["Tỉ lệ", `${Math.round(a.factor * 1000) / 10}%`];
-    if (a.kind === "offset") return ["Khoảng offset (mm)", fmt(a.distance)];
-    if (a.kind === "tape") return ["Khoảng cách (mm)", fmt(length(sub(a.to, a.from)))];
-    if (a.kind === "moveEntity") return ["Khoảng cách (mm)", fmt(Math.hypot(a.to[0] - a.base[0], a.to[1] - a.base[1]))];
-    if (a.kind === "rotateEntity") return ["Góc xoay (độ)", fmt(a.angle)];
-    if (a.kind === "scaleEntity") return ["Tỉ lệ", `${Math.round(a.factor * 1000) / 10}%`];
+    if (!a) return [this.tr("Số đo", "Measurement"), ""];
+    if (a.kind === "rect") return [this.tr("Dài × rộng (mm)", "Length × width (mm)"), `${fmt(Math.abs(a.end[0]))} × ${fmt(Math.abs(a.end[1]))}`];
+    if (a.kind === "circle") return [this.tr("Bán kính (mm)", "Radius (mm)"), fmt(a.r)];
+    if (a.kind === "push") return [this.tr("Khoảng kéo (mm)", "Pull distance (mm)"), fmt(a.d)];
+    if (a.kind === "move") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.base)))];
+    if (a.kind === "rotate") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
+    if (a.kind === "scale") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
+    if (a.kind === "offset") return [this.tr("Khoảng offset (mm)", "Offset distance (mm)"), fmt(a.distance)];
+    if (a.kind === "tape") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(length(sub(a.to, a.from)))];
+    if (a.kind === "moveEntity") return [this.tr("Khoảng cách (mm)", "Distance (mm)"), fmt(Math.hypot(a.to[0] - a.base[0], a.to[1] - a.base[1]))];
+    if (a.kind === "rotateEntity") return [this.tr("Góc xoay (độ)", "Rotation angle (°)"), fmt(a.angle)];
+    if (a.kind === "scaleEntity") return [this.tr("Tỉ lệ", "Scale"), `${Math.round(a.factor * 1000) / 10}%`];
     const [from, to] = [a.pts[a.pts.length - 1], this.cursorOnLine(a)];
-    return ["Chiều dài đoạn (mm)", to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
+    return [this.tr("Chiều dài đoạn (mm)", "Segment length (mm)"), to ? fmt(Math.hypot(to[0] - from[0], to[1] - from[1])) : ""];
   }
 
   // ---------- picking and snapping ----------
@@ -1120,8 +1248,11 @@ export class DrawEngine {
 
   // Vietnamese label for the current drawing-plane lock (see lockedPlaneAxis).
   private planeLockLabel(): string {
-    if (this.lockedPlaneAxis === null) return "không khoá";
-    return ["mặt đứng ⟂ trục X (đỏ)", "mặt đứng ⟂ trục Y (xanh lá)", "mặt đất, trục Z (xanh dương)"][this.lockedPlaneAxis];
+    if (this.lockedPlaneAxis === null) return this.tr("không khoá", "unlocked");
+    return this.tr(
+      ["mặt đứng ⟂ trục X (đỏ)", "mặt đứng ⟂ trục Y (xanh lá)", "mặt đất, trục Z (xanh dương)"][this.lockedPlaneAxis],
+      ["vertical plane ⟂ X axis (red)", "vertical plane ⟂ Y axis (green)", "the ground, Z axis (blue)"][this.lockedPlaneAxis],
+    );
   }
 
   // Where a new shape starts: a snapped point, a face, or the ground — UNLESS
@@ -1281,6 +1412,18 @@ export class DrawEngine {
     this.showHiddenGeometry = !this.showHiddenGeometry;
     this.drawOverlay();
     this.emit();
+  }
+
+  setLang(lang: Lang) {
+    this.lang = lang;
+    saveLang(lang);
+    this.emit();
+  }
+
+  // Shorthand for every hint/label string in this file: picks the Vietnamese
+  // or English version depending on the current `lang`. See i18n.ts.
+  private tr(vi: string, en: string): string {
+    return this.lang === "en" ? en : vi;
   }
 
   // "Xem > Lưới (thử nghiệm)" — Lát cắt 5, Bước 1 (xem trước khi sửa).
@@ -2676,7 +2819,7 @@ export class DrawEngine {
       for (const s of this.solids.filter((s) => a.ids.includes(s.id))) this.overlay.add(...this.solidObjects(translate(s, by), true));
       const color = a.axis === null ? COLORS.preview : [COLORS.x, COLORS.y, COLORS.z][a.axis];
       this.overlay.add(this.makeLine([a.base, a.to], color, true));
-      if (a.axis !== null) this.tipEl.textContent = AXIS_NAMES[a.axis];
+      if (a.axis !== null) this.tipEl.textContent = this.tr(AXIS_NAMES_VI[a.axis], AXIS_NAMES_EN[a.axis]);
     }
     if (a?.kind === "rotate") {
       this.rebuild();

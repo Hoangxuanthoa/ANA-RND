@@ -16,6 +16,8 @@
 //   - Ctrl+Shift+Z as a fixed bonus alias for Redo, alongside the
 //     configurable Redo binding (both are common conventions)
 
+import type { Lang } from "./i18n";
+
 export type ActionId =
   | "tool:select"
   | "tool:eraser"
@@ -48,34 +50,39 @@ export interface KeyBinding {
 
 export type ShortcutMap = Record<ActionId, KeyBinding | null>;
 
-export const ACTION_LABELS: Record<ActionId, string> = {
-  "tool:select": "Công cụ: Chọn",
-  "tool:eraser": "Công cụ: Tẩy (xoá nhanh)",
-  "tool:rect": "Công cụ: Chữ nhật",
-  "tool:circle": "Công cụ: Tròn",
-  "tool:polygon": "Công cụ: Đa giác",
-  "tool:star": "Công cụ: Ngôi sao",
-  "tool:line": "Công cụ: Đường viền",
-  "tool:arc": "Công cụ: Cung tròn",
-  "tool:push": "Công cụ: Đẩy / kéo",
-  "tool:move": "Công cụ: Di chuyển",
-  "tool:rotate": "Công cụ: Xoay (tự do)",
-  "tool:scale": "Công cụ: Phóng to / thu nhỏ",
-  "tool:offset": "Công cụ: Offset (tạo biên cách đều)",
-  "tool:tape": "Công cụ: Thước đo",
-  "tool:followme": "Công cụ: Follow Me",
-  undo: "Hoàn tác",
-  redo: "Làm lại",
-  selectAll: "Chọn tất cả",
-  delete: "Xoá",
-  rotateZ90: "Xoay 90° quanh trục đứng",
-  viewIso: "Góc nhìn Iso",
+export interface Bilingual {
+  vi: string;
+  en: string;
+}
+
+export const ACTION_LABELS: Record<ActionId, Bilingual> = {
+  "tool:select": { vi: "Công cụ: Chọn", en: "Tool: Select" },
+  "tool:eraser": { vi: "Công cụ: Tẩy (xoá nhanh)", en: "Tool: Eraser (quick delete)" },
+  "tool:rect": { vi: "Công cụ: Chữ nhật", en: "Tool: Rectangle" },
+  "tool:circle": { vi: "Công cụ: Tròn", en: "Tool: Circle" },
+  "tool:polygon": { vi: "Công cụ: Đa giác", en: "Tool: Polygon" },
+  "tool:star": { vi: "Công cụ: Ngôi sao", en: "Tool: Star" },
+  "tool:line": { vi: "Công cụ: Đường viền", en: "Tool: Line" },
+  "tool:arc": { vi: "Công cụ: Cung tròn", en: "Tool: Arc" },
+  "tool:push": { vi: "Công cụ: Đẩy / kéo", en: "Tool: Push/Pull" },
+  "tool:move": { vi: "Công cụ: Di chuyển", en: "Tool: Move" },
+  "tool:rotate": { vi: "Công cụ: Xoay (tự do)", en: "Tool: Rotate (free)" },
+  "tool:scale": { vi: "Công cụ: Phóng to / thu nhỏ", en: "Tool: Scale" },
+  "tool:offset": { vi: "Công cụ: Offset (tạo biên cách đều)", en: "Tool: Offset (equal-distance border)" },
+  "tool:tape": { vi: "Công cụ: Thước đo", en: "Tool: Tape Measure" },
+  "tool:followme": { vi: "Công cụ: Follow Me", en: "Tool: Follow Me" },
+  undo: { vi: "Hoàn tác", en: "Undo" },
+  redo: { vi: "Làm lại", en: "Redo" },
+  selectAll: { vi: "Chọn tất cả", en: "Select All" },
+  delete: { vi: "Xoá", en: "Delete" },
+  rotateZ90: { vi: "Xoay 90° quanh trục đứng", en: "Rotate 90° around the vertical axis" },
+  viewIso: { vi: "Góc nhìn Iso", en: "Iso view" },
 };
 
 // Order shown in the settings panel.
-export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
+export const ACTION_GROUPS: { title: Bilingual; actions: ActionId[] }[] = [
   {
-    title: "Công cụ",
+    title: { vi: "Công cụ", en: "Tools" },
     actions: [
       "tool:select",
       "tool:eraser",
@@ -94,7 +101,7 @@ export const ACTION_GROUPS: { title: string; actions: ActionId[] }[] = [
       "tool:followme",
     ],
   },
-  { title: "Thao tác", actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso"] },
+  { title: { vi: "Thao tác", en: "Actions" }, actions: ["undo", "redo", "selectAll", "delete", "rotateZ90", "viewIso"] },
 ];
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
@@ -193,8 +200,8 @@ export function findAction(e: KeyboardEvent, map: ShortcutMap): ActionId | null 
 
 const KEY_LABELS: Record<string, string> = { " ": "Space", delete: "Delete", backspace: "Backspace", escape: "Esc", enter: "Enter" };
 
-export function describeBinding(binding: KeyBinding | null): string {
-  if (!binding) return "— chưa gán —";
+export function describeBinding(binding: KeyBinding | null, lang: Lang = "vi"): string {
+  if (!binding) return lang === "en" ? "— not assigned —" : "— chưa gán —";
   const parts: string[] = [];
   if (binding.ctrl) parts.push("Ctrl");
   if (binding.shift) parts.push("Shift");
